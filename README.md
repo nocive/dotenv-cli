@@ -306,13 +306,20 @@ scripts/build.sh x86_64-unknown-linux-musl --stable # without nightly (~430 KB)
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` is
-   updated, and commit.
-2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+Merge a version bump. In a pull request, change `version` in `Cargo.toml`
+and run `cargo check` so `Cargo.lock` follows. Once it's merged and CI passes
+on `main`, the [auto-release workflow](.github/workflows/auto-release.yml)
+sees that `v<version>` doesn't exist yet and runs the
+[release workflow](.github/workflows/release.yml) on that commit. It builds
+every target, smoke-tests those that can run on their build machine, tests
+the archives in containers, and only then tags the commit and publishes a
+GitHub release with the archives and a `SHA256SUMS` file. Pushes that don't
+change the version release nothing.
 
-The [release workflow](.github/workflows/release.yml) builds every target,
-smoke-tests those that can run on their build machine, and publishes a GitHub
-release with the archives and a `SHA256SUMS` file.
+If a release fails, nothing is tagged: re-run it from the Actions tab, or
+merge a fix (the next green push to `main` releases the same version).
+Pushing a `v<version>` tag by hand also releases. Running the release
+workflow by hand from the Actions tab is a dry run that publishes nothing.
 
 ## License
 

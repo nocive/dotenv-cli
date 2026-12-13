@@ -139,8 +139,14 @@ archive names.
 
 ## Releasing
 
-Bump `version` in `Cargo.toml` (and `Cargo.lock` via `cargo check`), commit,
-then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds
-all targets, smoke-tests the runnable ones, and publishes archives named
+Merge a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` via
+`cargo check`). `.github/workflows/auto-release.yml` runs after CI passes on
+`main`; if `v<version>` has no tag yet it calls `release.yml` with the tag
+and commit. (Tags created with `GITHUB_TOKEN` don't trigger workflows, hence
+the call instead of a tag push.) The tag is created by the final publish
+step, after every build and container test passed, so a failed release
+leaves no tag and is simply retried. Pushing a `vX.Y.Z` tag by hand still
+works. `.github/workflows/release.yml` builds all targets, smoke-tests the
+runnable ones, and publishes archives named
 `dotenv-<target>.tar.gz` / `.zip` plus `SHA256SUMS`. `install.sh` depends
 on those exact names, so keep them stable.

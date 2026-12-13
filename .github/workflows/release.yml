@@ -1,17 +1,34 @@
 name: Release
 
-# Push a tag like `v0.1.0` (matching the version in Cargo.toml) to build all
-# targets and publish them as a GitHub release.
+# Builds all targets, tests them, and publishes them as a GitHub release.
+# Runs when:
+# - auto-release.yml calls it after a version bump lands on main (it passes
+#   the tag to create and the commit to release);
+# - a tag like `v0.1.0` (matching the version in Cargo.toml) is pushed;
+# - started by hand (workflow_dispatch): a dry run, nothing is published.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to create and publish, e.g. v0.2.0
+        type: string
+        required: true
+      ref:
+        description: Commit to build and tag
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # The release tag: given by auto-release.yml, or the pushed tag. Empty for
+  # a dry run.
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
 
 jobs:
   build:
@@ -43,12 +60,14 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Check tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: env.TAG != ''
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
+          test "v$version" = "$TAG" || { echo "::error::tag $TAG != Cargo.toml v$version"; exit 1; }
 
       - uses: mlugg/setup-zig@v2
         if: runner.os == 'Linux'
@@ -87,10 +106,11 @@ jobs:
     uses: ./.github/workflows/containers.yml
     with:
       from-artifacts: true
+      ref: ${{ inputs.ref }}
 
   release:
     needs: [build, containers]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: inputs.tag || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -104,8 +124,11 @@ jobs:
           cd out
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
+      # Creates the tag (at `ref`) if it doesn't exist yet.
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ inputs.ref || github.sha }}
           files: out/*
           generate_release_notes: true
           fail_on_unmatched_files: true

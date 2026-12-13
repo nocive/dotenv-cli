@@ -13,6 +13,10 @@ on:
         description: Test the release archives uploaded by the calling workflow instead of building
         type: boolean
         default: false
+      ref:
+        description: Commit to check out (default is the one that triggered the run)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -69,6 +73,8 @@ jobs:
             qemu: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: mlugg/setup-zig@v2
         with:
