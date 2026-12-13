@@ -18,7 +18,7 @@ fn missing_command_exits_127() {
 
 #[cfg(unix)]
 mod unix {
-    use super::common::{path_str, Dir};
+    use super::common::{json_document, path_str, Dir, JSON_PAYLOAD};
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader};
     use std::os::unix::ffi::OsStrExt;
@@ -285,6 +285,48 @@ mod unix {
             .env("PATH", &path)
             .run();
         out.assert_code(127);
+    }
+
+    #[test]
+    fn multiline_json_reaches_the_command_intact() {
+        let d = Dir::new(&[(".env", &format!("JSON='{JSON_PAYLOAD}'\n"))]);
+        let out = sh(&d, &[], r#"printf %s "$JSON""#);
+        out.assert_code(0);
+        assert_eq!(out.stdout, JSON_PAYLOAD);
+    }
+
+    #[test]
+    fn large_json_reaches_the_command_intact() {
+        // About 100 KB, under Linux's 128 KiB limit for one variable.
+        let json = json_document(1_300);
+        assert!(
+            json.len() > 90_000 && json.len() < 120_000,
+            "{}",
+            json.len()
+        );
+        let d = Dir::new(&[(".env", &format!("JSON='{json}'\n"))]);
+        let out = sh(&d, &[], r#"printf %s "$JSON""#);
+        out.assert_code(0);
+        assert_eq!(out.stdout, json);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn variable_too_large_for_the_kernel_is_named() {
+        // Bigger than the per-variable limit even with 64 KiB pages (2 MiB).
+        let json = json_document(30_000);
+        assert!(json.len() > 2_200_000);
+        let d = Dir::new(&[(".env", &format!("SMALL=1\nJSON='{json}'\n"))]);
+        let out = d.dotenv(&["--", "true"]).run();
+        out.assert_code(126);
+        assert!(
+            out.stderr.starts_with(&format!(
+                "dotenv: true: can't run it: variable JSON is {} bytes, more than the ",
+                json.len()
+            )) && out.stderr.ends_with(" bytes Linux allows per variable\n"),
+            "{}",
+            out.stderr
+        );
     }
 
     #[test]
