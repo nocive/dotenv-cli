@@ -192,6 +192,22 @@ Quoting rules:
 - Variable names are made of letters, digits, `_`, `.` and `-`. The same
   names are accepted by `-v`.
 
+JSON and other structured values fit best in single quotes: they can span
+lines, and `$`, `#`, `"` and backslashes inside them are kept exactly:
+
+```sh
+CONFIG='{
+  "price": "$9.99",
+  "path": "C:\\app",
+  "hosts": [{"name": "a", "port": 8080}]
+}'
+```
+
+Values have no size limit of their own, but Linux allows at most 128 KiB
+for each variable passed to a command (32 memory pages). A bigger value
+still works with `-p`; running a command with it fails with exit status 126
+and names the variable.
+
 ### Interpolation
 
 Values that are unquoted, in double quotes or in backticks are interpolated.

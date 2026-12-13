@@ -1,7 +1,7 @@
 //! The `.env` file format, checked through the binary.
 
 mod common;
-use common::Dir;
+use common::{json_document, Dir, JSON_PAYLOAD};
 
 fn value(content: &str, name: &str) -> String {
     Dir::new(&[(".env", content)]).print(&["--no-expand"], name)
@@ -180,6 +180,27 @@ fn trailing_backslash_in_quotes_does_not_swallow_following_lines() {
     assert_eq!(d.print(&[], "SINGLE"), r"end\");
     assert_eq!(d.print(&[], "BACK"), r"x\");
     assert_eq!(d.print(&[], "AFTER"), "still here");
+}
+
+#[test]
+fn multiline_json_in_single_quotes() {
+    let d = Dir::new(&[(
+        ".env",
+        &format!("BEFORE=1\nJSON='{JSON_PAYLOAD}' # comment\nAFTER=2\n"),
+    )]);
+    assert_eq!(d.print(&[], "JSON"), JSON_PAYLOAD);
+    assert_eq!(d.print(&[], "BEFORE"), "1");
+    assert_eq!(d.print(&[], "AFTER"), "2");
+}
+
+#[test]
+fn large_multiline_json() {
+    // About 1 MB over 84,000 lines: parsing has no size limit of its own.
+    let json = json_document(14_000);
+    assert!(json.len() > 1_000_000);
+    let d = Dir::new(&[(".env", &format!("JSON='{json}'\nAFTER=after\n"))]);
+    assert_eq!(d.print(&[], "JSON"), json);
+    assert_eq!(d.print(&[], "AFTER"), "after");
 }
 
 #[test]

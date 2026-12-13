@@ -262,6 +262,7 @@ mod unix {
     const ENOEXEC: i32 = 8;
     const EACCES: i32 = 13;
     const ENOTDIR: i32 = 20;
+    const E2BIG: i32 = 7;
     /// The search path when PATH is unset (musl's default).
     const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/bin:/usr/bin";
 
@@ -364,6 +365,9 @@ mod unix {
             .or(not_found)
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "command not found"));
 
+        if err.raw_os_error() == Some(E2BIG) {
+            too_big(program, &env_strings);
+        }
         eprintln!("dotenv: {}: {err}", program.to_string_lossy());
         process::exit(if err.kind() == io::ErrorKind::NotFound {
             127
@@ -371,6 +375,32 @@ mod unix {
             126
         });
     }
+
+    /// Explains an E2BIG ("Argument list too long") that's really about the
+    /// environment: Linux limits each variable (`NAME=value`) to 32 pages,
+    /// usually 128 KiB, on top of the total for arguments and environment.
+    #[cfg(target_os = "linux")]
+    fn too_big(program: &OsString, env: &[CString]) {
+        extern "C" {
+            fn sysconf(name: c_int) -> std::ffi::c_long;
+        }
+        const _SC_PAGESIZE: c_int = 30;
+        let limit = 32 * unsafe { sysconf(_SC_PAGESIZE) }.max(4096) as usize;
+        // The kernel counts the terminating NUL.
+        if let Some(var) = env.iter().find(|s| s.as_bytes().len() + 1 > limit) {
+            let bytes = var.as_bytes();
+            let name = &bytes[..bytes.iter().position(|&c| c == b'=').unwrap_or(0)];
+            eprintln!(
+                "dotenv: {}: can't run it: variable {} is {} bytes, more than the {limit} bytes Linux allows per variable",
+                program.to_string_lossy(),
+                String::from_utf8_lossy(name),
+                bytes.len() - name.len() - 1,
+            );
+            process::exit(126);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn too_big(_: &OsString, _: &[CString]) {}
 
     /// Whether a file that `execve` rejected is a script without `#!`
     /// rather than, say, a binary for another architecture (whose "exec

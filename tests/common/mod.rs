@@ -172,3 +172,41 @@ pub fn binary() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_dotenv")))
 }
+
+/// A realistic multiline JSON document with the characters that matter to
+/// the `.env` format inside it: `$`, `${...}`, `#`, backslashes, JSON
+/// escapes, double quotes and non-ASCII text. In single quotes it must
+/// arrive byte for byte.
+pub const JSON_PAYLOAD: &str = r#"{
+  "service": "billing",
+  "version": 3,
+  "enabled": true,
+  "ratio": -0.25e3,
+  "nothing": null,
+  "price": "$9.99 # not a comment",
+  "template": "Hello ${NAME}, total: $TOTAL",
+  "path": "C:\\Users\\app\\config",
+  "escapes": "line1\nline2\t\"quoted\" \u00e9",
+  "unicode": "naïve café 日本 🚀",
+  "url": "https://example.com/a?b=1&c=2#frag",
+  "empty": {},
+  "list": [1, 2, [3, {"deep": [true, false]}]],
+
+  "hosts": [
+    {"name": "a", "port": 8080},
+    {"name": "b", "port": 8081}
+  ]
+}"#;
+
+/// A pretty-printed JSON array of `items` objects (about 76 bytes each),
+/// for testing large multiline values.
+pub fn json_document(items: usize) -> String {
+    let mut s = String::from("[\n");
+    for i in 0..items {
+        let sep = if i + 1 < items { "," } else { "" };
+        s += &format!(
+            "  {{\n    \"id\": {i},\n    \"name\": \"item #{i}\",\n    \"tags\": [\"$x\", \"a\\\\b\"]\n  }}{sep}\n"
+        );
+    }
+    s + "]"
+}
