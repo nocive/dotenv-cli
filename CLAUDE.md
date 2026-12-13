@@ -139,8 +139,9 @@ archive names.
 
 ## Releasing
 
-Merge a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock` via
-`cargo check`). `.github/workflows/auto-release.yml` runs after CI passes on
+Merge a PR that bumps `version` in `Cargo.toml` and `Cargo.lock`;
+`scripts/release.sh <major|minor|patch>` creates and pushes that branch and
+prints the PR link. `.github/workflows/auto-release.yml` runs after CI passes on
 `main`; if `v<version>` has no tag yet it calls `release.yml` with the tag
 and commit. (Tags created with `GITHUB_TOKEN` don't trigger workflows, hence
 the call instead of a tag push.) The tag is created by the final publish

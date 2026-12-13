@@ -306,8 +306,15 @@ scripts/build.sh x86_64-unknown-linux-musl --stable # without nightly (~430 KB)
 
 ## Releasing
 
-Merge a version bump. In a pull request, change `version` in `Cargo.toml`
-and run `cargo check` so `Cargo.lock` follows. Once it's merged and CI passes
+Merge a version bump:
+
+```sh
+scripts/release.sh patch    # or minor, major
+```
+
+This branches `release/v<next>` off the latest `origin/main`, bumps the
+version in `Cargo.toml` and `Cargo.lock`, commits, pushes (after asking),
+and prints the link to open the pull request. Once it's merged and CI passes
 on `main`, the [auto-release workflow](.github/workflows/auto-release.yml)
 sees that `v<version>` doesn't exist yet and runs the
 [release workflow](.github/workflows/release.yml) on that commit. It builds
