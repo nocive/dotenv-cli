@@ -5,7 +5,9 @@ mod parse;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::process::{self, Command};
+use std::process;
+#[cfg(not(unix))]
+use std::process::Command;
 
 use expand::Unset;
 
@@ -77,12 +79,23 @@ fn fail(msg: &str) -> ! {
     process::exit(1);
 }
 
+/// A command-line usage error.
+fn usage_error(msg: &str) -> ! {
+    eprintln!(
+        "dotenv: {msg}\n{}\nTry 'dotenv --help' for more information.",
+        args::USAGE_LINE
+    );
+    process::exit(1);
+}
+
 /// Reads all files and applies the precedence rules.
 ///
+/// `-v` variables win over everything, so file values for them are dropped.
 /// Without override: the inherited environment wins, then the first file
 /// defining a key. With override: the last file defining a key wins over
-/// everything. Within one file the last definition of a key wins.
-fn load(files: &[OsString], override_: bool, quiet: bool) -> Vec<FileVar> {
+/// the environment. Within one file the last definition of a key wins.
+fn load(files: &[OsString], args: &args::Args) -> Vec<FileVar> {
+    let override_ = args.override_;
     let mut vars: Vec<FileVar> = Vec::new();
     for (file, path) in files.iter().enumerate() {
         let src = match std::fs::read(path) {
@@ -105,15 +118,11 @@ fn load(files: &[OsString], override_: bool, quiet: bool) -> Vec<FileVar> {
                 None => entries.push(e),
             }
         }
-        if !quiet {
-            eprintln!(
-                "[dotenv] injecting env ({}) from {}",
-                entries.len(),
-                path.to_string_lossy()
-            );
-        }
-
+        let mut applied = 0;
         for e in entries {
+            if args.vars.iter().any(|(k, _)| *k == e.key) {
+                continue;
+            }
             let existing = vars.iter().position(|v| v.key == e.key);
             let var = FileVar {
                 file,
@@ -123,20 +132,24 @@ fn load(files: &[OsString], override_: bool, quiet: bool) -> Vec<FileVar> {
             };
             match existing {
                 Some(i) if override_ => vars[i] = var,
-                Some(_) => {}
+                Some(_) => continue,
                 None if override_ || env::var_os(&var.key).is_none() => vars.push(var),
-                None => {}
+                None => continue,
             }
+            applied += 1;
+        }
+        if !args.quiet {
+            eprintln!(
+                "[dotenv] injecting env ({applied}) from {}",
+                path.to_string_lossy()
+            );
         }
     }
     vars
 }
 
 fn main() {
-    let args = args::parse(env::args_os().skip(1)).unwrap_or_else(|e| {
-        eprintln!("dotenv: {e}\n\n{}", args::USAGE);
-        process::exit(1)
-    });
+    let args = args::parse(env::args_os().skip(1)).unwrap_or_else(|e| usage_error(&e));
     let mut out = io::stdout().lock();
 
     if args.help {
@@ -159,10 +172,7 @@ fn main() {
         return;
     }
 
-    let mut vars = load(&files, args.override_, args.quiet);
-    // `-v` wins over files: drop the file values it replaces, so they are
-    // never evaluated (and a `${VAR:?msg}` check in them can't fail).
-    vars.retain(|v| !args.vars.iter().any(|(k, _)| *k == v.key));
+    let vars = load(&files, &args);
     let mut resolver = Resolver {
         cli: &args.vars,
         vars: &vars,
@@ -175,6 +185,14 @@ fn main() {
     let mut values = Vec::with_capacity(vars.len());
     for i in 0..vars.len() {
         match resolver.resolve(i) {
+            Ok(v) if v.contains('\0') => {
+                let var = &vars[i];
+                fail(&format!(
+                    "{}: {}: value contains a NUL byte, which can't be passed to a command",
+                    files[var.file].to_string_lossy(),
+                    var.key
+                ))
+            }
             Ok(v) => values.push(v),
             Err(e) => {
                 let var = &vars[e.origin.unwrap_or(i)];
@@ -197,86 +215,192 @@ fn main() {
     }
 
     let Some((program, rest)) = args.command.split_first() else {
-        eprint!("{}", args::USAGE);
-        process::exit(1)
+        usage_error("no command given")
     };
 
-    let mut cmd = Command::new(program);
-    cmd.args(rest);
-    for (var, value) in vars.iter().zip(values) {
-        cmd.env(&var.key, value);
-    }
-    for (k, v) in &args.vars {
-        cmd.env(k, v);
-    }
+    let mut env: Vec<(&str, &str)> = vars
+        .iter()
+        .map(|v| v.key.as_str())
+        .zip(values.iter().map(String::as_str))
+        .collect();
+    env.extend(args.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     drop(out);
-    run(cmd, program);
+    run(program, rest, &env);
 }
 
-/// Replaces this process with the command, so signals, the exit status and
-/// the process id all belong to the command itself.
 #[cfg(unix)]
-fn run(mut cmd: Command, program: &OsString) -> ! {
-    use std::os::unix::process::CommandExt;
-    let mut err = cmd.exec();
+use unix::run;
 
-    // An executable file without a `#!` line: run it with /bin/sh, as POSIX
-    // `execvp` does. glibc already does this inside `exec`, musl does not;
-    // doing it here makes every build behave the same.
-    const ENOEXEC: i32 = 8; // the same on Linux, macOS and the BSDs
-    if err.raw_os_error() == Some(ENOEXEC) {
-        if let Some(path) = find_program(&cmd, program) {
-            let mut sh = Command::new("/bin/sh");
-            sh.arg(path).args(cmd.get_args());
-            for (k, v) in cmd.get_envs() {
-                if let Some(v) = v {
-                    sh.env(k, v);
+/// Running the command on Unix: `exec` in place of this process, so signals,
+/// the exit status and the process id all belong to the command itself.
+///
+/// This calls `execve` directly instead of `execvp`, so that the PATH search
+/// and the handling of files without `#!` are the same with every libc:
+/// glibc's `execvp` hands *any* file the kernel rejects to /bin/sh (even a
+/// binary for another architecture), musl's never does. Here only files that
+/// look like scripts go to /bin/sh, as POSIX intends.
+#[cfg(unix)]
+mod unix {
+    use std::ffi::{c_char, c_int, CString, OsStr, OsString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::{env, process, ptr};
+
+    extern "C" {
+        fn execve(
+            path: *const c_char,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> c_int;
+        fn signal(signum: c_int, handler: usize) -> usize;
+    }
+    const SIGPIPE: c_int = 13; // the same on Linux, macOS and the BSDs
+    const SIG_DFL: usize = 0;
+    // errno values, the same on Linux, macOS and the BSDs.
+    const ENOENT: i32 = 2;
+    const ENOEXEC: i32 = 8;
+    const EACCES: i32 = 13;
+    const ENOTDIR: i32 = 20;
+    /// The search path when PATH is unset (musl's default).
+    const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/bin:/usr/bin";
+
+    fn cstring(s: &OsStr) -> CString {
+        // Arguments and environment can't contain NUL: the OS passed them
+        // to us as C strings, and `.env` values were checked.
+        CString::new(s.as_bytes()).expect("no NUL bytes")
+    }
+
+    /// A NULL-terminated array of pointers into `strings`.
+    fn pointers(strings: &[CString]) -> Vec<*const c_char> {
+        strings
+            .iter()
+            .map(|s| s.as_ptr())
+            .chain([ptr::null()])
+            .collect()
+    }
+
+    /// Replaces the process with `path`, or returns the error.
+    fn exec(path: &Path, argv: &[CString], envp: &[*const c_char]) -> io::Error {
+        let path = cstring(path.as_os_str());
+        let argv = pointers(argv);
+        unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        io::Error::last_os_error()
+    }
+
+    pub fn run(program: &OsString, args: &[OsString], vars: &[(&str, &str)]) -> ! {
+        // The environment: inherited, then our variables on top.
+        let mut environ: Vec<(OsString, OsString)> = env::vars_os().collect();
+        for (k, v) in vars {
+            match environ.iter_mut().find(|(ek, _)| ek == k) {
+                Some(e) => e.1 = (*v).into(),
+                None => environ.push(((*k).into(), (*v).into())),
+            }
+        }
+        let path_var = environ
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone());
+        let env_strings: Vec<CString> = environ
+            .iter()
+            .map(|(k, v)| {
+                let mut kv = k.clone();
+                kv.push("=");
+                kv.push(v);
+                cstring(&kv)
+            })
+            .collect();
+        let envp = pointers(&env_strings);
+
+        let argv: Vec<CString> = std::iter::once(program)
+            .chain(args)
+            .map(|a| cstring(a))
+            .collect();
+
+        // Rust ignores SIGPIPE; the command must start with the default.
+        unsafe { signal(SIGPIPE, SIG_DFL) };
+
+        // Candidates, as `execvp` searches them.
+        let candidates: Vec<PathBuf> = if program.is_empty() {
+            Vec::new()
+        } else if program.as_bytes().contains(&b'/') {
+            vec![PathBuf::from(program)]
+        } else {
+            let search = path_var.as_ref().map_or(DEFAULT_PATH, |p| p.as_bytes());
+            search
+                .split(|&c| c == b':')
+                .map(|dir| match dir {
+                    b"" => Path::new(".").join(program),
+                    dir => Path::new(OsStr::from_bytes(dir)).join(program),
+                })
+                .collect()
+        };
+
+        // Like `execvp`: keep looking past "not found" and "permission
+        // denied" (reported if nothing else is found), stop at anything else.
+        let mut not_found = None;
+        let mut denied = None;
+        let mut failed = None;
+        for path in &candidates {
+            let e = exec(path, &argv, &envp);
+            match e.raw_os_error() {
+                Some(ENOEXEC) if looks_like_script(path) => {
+                    let mut sh_argv =
+                        vec![cstring(OsStr::new("/bin/sh")), cstring(path.as_os_str())];
+                    sh_argv.extend(argv[1..].iter().cloned());
+                    failed = Some(exec(Path::new("/bin/sh"), &sh_argv, &envp));
+                    break;
+                }
+                Some(ENOENT | ENOTDIR) => not_found = Some(e),
+                Some(EACCES) => denied = Some(e),
+                _ => {
+                    failed = Some(e);
+                    break;
                 }
             }
-            err = sh.exec();
         }
+        let err = failed
+            .or(denied)
+            .or(not_found)
+            .unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+
+        eprintln!("dotenv: {}: {err}", program.to_string_lossy());
+        process::exit(if err.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        });
     }
 
-    eprintln!("dotenv: {}: {err}", program.to_string_lossy());
-    process::exit(if err.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    });
-}
-
-/// The file `exec` ran for `program`: `program` itself if it contains a `/`,
-/// otherwise the first executable file named `program` in the command's PATH.
-#[cfg(unix)]
-fn find_program(cmd: &Command, program: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    if program.as_bytes().contains(&b'/') {
-        return Some(program.into());
+    /// Whether a file that `execve` rejected is a script without `#!`
+    /// rather than, say, a binary for another architecture (whose "exec
+    /// format error" is the useful message): it must not start with a known
+    /// binary magic number or contain NUL bytes near the start.
+    fn looks_like_script(path: &Path) -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 512];
+        let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
+            return false;
+        };
+        let head = &head[..n];
+        const MAGIC: &[&[u8]] = &[
+            b"\x7fELF",
+            b"\xfe\xed\xfa\xce",
+            b"\xfe\xed\xfa\xcf",
+            b"\xce\xfa\xed\xfe",
+            b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe",
+            b"MZ",
+        ];
+        !MAGIC.iter().any(|m| head.starts_with(m)) && !head.contains(&0)
     }
-    let path = match cmd.get_envs().find(|(k, _)| *k == "PATH") {
-        Some((_, v)) => v.map(std::ffi::OsStr::to_os_string),
-        None => env::var_os("PATH"),
-    }
-    // The default musl uses when PATH is unset.
-    .unwrap_or_else(|| "/usr/local/bin:/bin:/usr/bin".into());
-
-    path.as_bytes()
-        .split(|&c| c == b':')
-        .map(|dir| match dir {
-            b"" => Path::new(".").join(program),
-            dir => Path::new(std::ffi::OsStr::from_bytes(dir)).join(program),
-        })
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
 }
 
 /// Windows has no exec: run the command as a child and forward its exit code.
 #[cfg(not(unix))]
-fn run(mut cmd: Command, program: &OsString) -> ! {
+fn run(program: &OsString, args: &[OsString], vars: &[(&str, &str)]) -> ! {
+    let mut cmd = Command::new(program);
+    cmd.args(args).envs(vars.iter().copied());
     #[cfg(windows)]
     {
         // Ctrl+C / Ctrl+Break reach every process attached to the console.

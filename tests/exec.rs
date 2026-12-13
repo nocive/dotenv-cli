@@ -235,6 +235,77 @@ mod unix {
     }
 
     #[test]
+    fn command_gets_default_sigpipe_handling() {
+        // `yes` must be killed by SIGPIPE when its reader goes away (an
+        // ignored SIGPIPE would make it fail with EPIPE instead, or loop).
+        let d = Dir::new(&[]);
+        let mut run = d.dotenv(&["--", "yes"]);
+        let mut child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "y\n");
+        // The reader is dropped here.
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(13), "{status:?}");
+    }
+
+    #[test]
+    fn path_search_skips_entries_that_cannot_run() {
+        let d = Dir::new(&[]);
+        script(&d, "noexec/dotenv-test-tool", "echo wrong", 0o644);
+        std::fs::create_dir_all(d.path.join("dir/dotenv-test-tool")).unwrap();
+        d.write("notadir", "file");
+        script(&d, "good/dotenv-test-tool", "echo right", 0o755);
+        let path = ["noexec", "dir", "notadir", "missing", "good"]
+            .map(|p| path_str(&d.path.join(p)).to_owned())
+            .join(":");
+        let out = d
+            .dotenv(&["--", "dotenv-test-tool"])
+            .env("PATH", &path)
+            .run();
+        out.assert_code(0);
+        assert_eq!(out.stdout, "right\n");
+    }
+
+    #[test]
+    fn only_non_executable_matches_exit_126() {
+        let d = Dir::new(&[]);
+        script(&d, "noexec/dotenv-test-tool", "echo wrong", 0o644);
+        let path = path_str(&d.path.join("noexec")).to_owned();
+        let out = d
+            .dotenv(&["--", "dotenv-test-tool"])
+            .env("PATH", &path)
+            .run();
+        out.assert_code(126);
+        assert!(out.stderr.contains("ermission denied"), "{out:?}");
+        let out = d
+            .dotenv(&["--", "dotenv-test-nowhere"])
+            .env("PATH", &path)
+            .run();
+        out.assert_code(127);
+    }
+
+    #[test]
+    fn binary_for_another_architecture_is_not_run_with_sh() {
+        let d = Dir::new(&[]);
+        // An ELF header the kernel can't run: `exec` fails with ENOEXEC,
+        // which must be reported rather than handed to /bin/sh.
+        let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+        elf.resize(256, 0xff);
+        let p = d.write("foreign-binary", &elf);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = d.dotenv(&["--", "./foreign-binary"]).run();
+        out.assert_code(126);
+        assert!(
+            out.stderr.starts_with("dotenv: ./foreign-binary: ")
+                && out.stderr.contains("format error"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn non_executable_script_without_shebang_still_exits_126() {
         let d = Dir::new(&[]);
         raw_script(&d, "plain.sh", "echo nope\n", 0o644);

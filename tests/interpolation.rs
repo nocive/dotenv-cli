@@ -288,7 +288,8 @@ DOUBLE="a\\b\tc"
     assert_eq!(p("WIN"), r"C:\Users$X\dir");
     assert_eq!(p("UNC"), r"\\server\share$X");
     assert_eq!(p("TRAILING"), r"end\\");
-    assert_eq!(p("DOUBLE"), r"a\\b\tc");
+    // In double quotes `\\` is one backslash; `\t` is kept as written.
+    assert_eq!(p("DOUBLE"), r"a\b\tc");
 }
 
 #[test]

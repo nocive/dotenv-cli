@@ -4,7 +4,7 @@
 #   scripts/container-test.sh --platform linux/arm64 --image alpine:3 \
 #     --binary dist/aarch64-unknown-linux-musl/dotenv \
 #     --tests dist-tests/aarch64-unknown-linux-musl \
-#     [--installer aarch64-unknown-linux-musl]
+#     [--installer aarch64-unknown-linux-musl [--archive dotenv-<target>.tar.gz]]
 #
 # 1. Runs the whole test suite (built with scripts/build-tests.sh) in the
 #    container, as root.
@@ -13,12 +13,14 @@
 #    and `docker stop` delivering SIGTERM to the command.
 # 4. With --installer <target>: installs the binary with install.sh from a
 #    local HTTP mirror, as `curl|sh` or `wget|sh` would, and checks that a
-#    corrupted download is rejected.
+#    corrupted download and a missing SHA256SUMS are rejected. The mirror
+#    serves --archive (a release archive) if given, otherwise the binary
+#    packaged by scripts/package.sh, i.e. the same layout.
 #
 # Platforms other than the host's need QEMU (docker/setup-qemu-action).
 set -euo pipefail
 
-platform="" image="" binary="" tests="" installer=""
+platform="" image="" binary="" tests="" installer="" archive=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --platform) platform="$2"; shift 2 ;;
@@ -26,6 +28,7 @@ while [ $# -gt 0 ]; do
     --binary) binary="$2"; shift 2 ;;
     --tests) tests="$2"; shift 2 ;;
     --installer) installer="$2"; shift 2 ;;
+    --archive) archive="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -101,13 +104,18 @@ echo "ok: exit $code after ${elapsed}s"
 
 if [ -n "$installer" ]; then
   step "install.sh from a local mirror"
-  for kind in good bad; do
-    mkdir -p "$work/mirror/$kind/pkg"
-    cp "$work/bin/dotenv" "$work/mirror/$kind/pkg/"
-    tar -C "$work/mirror/$kind/pkg" -czf "$work/mirror/$kind/dotenv-$installer.tar.gz" dotenv
-    (cd "$work/mirror/$kind" && sha256sum "dotenv-$installer.tar.gz" > SHA256SUMS)
+  name="dotenv-$installer.tar.gz"
+  if [ -n "$archive" ]; then
+    cp "$archive" "$work/$name"
+  else
+    "$root/scripts/package.sh" "$installer" "$work/bin/dotenv" "$work" >/dev/null
+  fi
+  for kind in good bad nosums; do
+    mkdir -p "$work/mirror/$kind"
+    cp "$work/$name" "$work/mirror/$kind/"
   done
-  sed -i 's/^[0-9a-f]\{8\}/00000000/' "$work/mirror/bad/SHA256SUMS"
+  (cd "$work/mirror/good" && sha256sum "$name" > SHA256SUMS)
+  sed 's/^[0-9a-f]\{8\}/00000000/' "$work/mirror/good/SHA256SUMS" > "$work/mirror/bad/SHA256SUMS"
   cp "$root/install.sh" "$work/mirror/install.sh"
 
   port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -133,7 +141,12 @@ if [ -n "$installer" ]; then
     fi
     grep -q 'checksum mismatch' /tmp/err
     test ! -e /tmp/bad/dotenv
-    echo ok: installed, checksum mismatch rejected
+    if get http://127.0.0.1:$port/install.sh | DOTENV_BASE_URL=http://127.0.0.1:$port/nosums DOTENV_INSTALL_DIR=/tmp/nosums sh 2>/tmp/err; then
+      echo 'download without SHA256SUMS was accepted' >&2; exit 1
+    fi
+    grep -q 'could not download' /tmp/err
+    test ! -e /tmp/nosums/dotenv
+    echo ok: installed, checksum mismatch and missing SHA256SUMS rejected
   "
   docker run --rm --platform "$platform" --network host "$image" /bin/sh -c "$script"
 fi

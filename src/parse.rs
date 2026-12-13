@@ -4,7 +4,14 @@
 //! * keys made of `[A-Za-z0-9_.-]`
 //! * unquoted values end at `#` (inline comment) or end of line, and are trimmed
 //! * `'single'`, `"double"` and `` `backtick` `` quoted values, which may span
-//!   multiple lines; in double quotes `\n` and `\r` are turned into newlines
+//!   multiple lines
+//! * single quotes and backticks are fully literal: no escapes, and the value
+//!   ends at the first matching quote
+//! * in double quotes a backslash escapes the next character: `\"` is `"`,
+//!   `\\` is `\`, `\n` and `\r` are a newline and a carriage return, and any
+//!   other `\c` is kept as written. A run of backslashes right before `$` is
+//!   left for interpolation (see `expand.rs`), so `\$X` and `\\$X` keep their
+//!   meaning.
 //! * a repeated key: the last one in the file wins (handled by the caller)
 //! * single-quoted values are marked as literal, so they are never
 //!   interpolated (as in a POSIX shell)
@@ -23,6 +30,47 @@ fn is_key_byte(b: u8) -> bool {
 
 fn is_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c')
+}
+
+/// Whether `name` is a valid variable name (the same rule as `.env` keys).
+pub fn is_valid_key(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_key_byte)
+}
+
+/// Unescapes the contents of a double-quoted value.
+fn unescape_double(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut run = 1;
+        while chars.peek() == Some(&'\\') {
+            chars.next();
+            run += 1;
+        }
+        if chars.peek() == Some(&'$') {
+            // Interpolation handles backslashes in front of `$`.
+            out.extend(std::iter::repeat('\\').take(run));
+            continue;
+        }
+        out.extend(std::iter::repeat('\\').take(run / 2));
+        if run % 2 == 1 {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+    }
+    out
 }
 
 pub fn parse(src: &str) -> Vec<Entry> {
@@ -108,7 +156,9 @@ pub fn parse(src: &str) -> Vec<Entry> {
             let mut k = i + 1;
             let mut close = None;
             while k < len {
-                if b[k] == b'\\' && k + 1 < len && b[k + 1] == q {
+                // Only double quotes have escapes, and there a backslash
+                // always escapes the next character, so `"C:\\"` closes.
+                if q == b'"' && b[k] == b'\\' {
                     k += 2;
                 } else if b[k] == q {
                     close = Some(k);
@@ -120,7 +170,7 @@ pub fn parse(src: &str) -> Vec<Entry> {
             if let Some(k) = close {
                 let raw = &s[i + 1..k];
                 let value = if q == b'"' {
-                    raw.replace("\\n", "\n").replace("\\r", "\r")
+                    unescape_double(raw)
                 } else {
                     raw.to_owned()
                 };
@@ -204,7 +254,44 @@ mod tests {
         assert_eq!(one("A=`back`"), "back");
         assert_eq!(one("A=\"  padded  \""), "  padded  ");
         assert_eq!(one("A=\"unterminated"), "\"unterminated");
-        assert_eq!(one(r#"A="say \"hi\"""#), r#"say \"hi\""#);
+        assert_eq!(one(r#"A="say \"hi\"""#), r#"say "hi""#);
+    }
+
+    #[test]
+    fn trailing_backslashes_do_not_swallow_lines() {
+        let src = r#"A="C:\\dir\\"
+B="second"
+C='end\'
+D=`x\`
+E=e"#;
+        assert_eq!(
+            kv(src),
+            vec![
+                ("A".into(), r"C:\dir\".into()),
+                ("B".into(), "second".into()),
+                ("C".into(), r"end\".into()),
+                ("D".into(), r"x\".into()),
+                ("E".into(), "e".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn double_quote_escapes() {
+        assert_eq!(one(r#"A="a\\b""#), r"a\b");
+        assert_eq!(one(r#"A="a\\\\b""#), r"a\\b");
+        assert_eq!(one(r#"A="a\\nb""#), r"a\nb");
+        assert_eq!(one(r#"A="tab\tstays""#), r"tab\tstays");
+        assert_eq!(one(r#"A="C:\dir""#), r"C:\dir");
+        // Left for interpolation, which gives `\$` / `\\$` their meaning.
+        assert_eq!(one(r#"A="\$X \\$X \\\$X""#), r"\$X \\$X \\\$X");
+        // An escaped quote doesn't close the value.
+        assert_eq!(one(r#"A="ends\"""#), r#"ends""#);
+    }
+
+    #[test]
+    fn single_quotes_have_no_escapes() {
+        assert_eq!(kv(r"A='it\'s'"), vec![("A".into(), r"it\".into())]);
     }
 
     #[test]

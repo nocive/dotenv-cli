@@ -19,23 +19,42 @@ Linux and macOS:
 curl -fsSL https://raw.githubusercontent.com/nocive/dotenv-cli/main/install.sh | sh
 ```
 
-The script installs to `~/.local/bin` (or `/usr/local/bin` as root). You can
-set `DOTENV_INSTALL_DIR`, `DOTENV_VERSION=v0.1.0`, or `DOTENV_LIBC=gnu` to
-change the defaults, or `DOTENV_BASE_URL` to download from a mirror of the
-release files. It verifies the download against the release's `SHA256SUMS`,
-and works with either `curl` or `wget`, including busybox `wget`.
+The script installs to `~/.local/bin` (or `/usr/local/bin` as root). It
+works with `curl` or `wget`, including busybox `wget`. These variables
+change its defaults:
+
+| Variable | Effect |
+|----------|--------|
+| `DOTENV_INSTALL_DIR` | where to install the binary |
+| `DOTENV_VERSION` | release to install, e.g. `v0.1.0` (default: the latest) |
+| `DOTENV_LIBC=gnu` | on Linux, install the glibc build instead of the static musl one |
+| `DOTENV_BASE_URL` | download from a mirror of the release files |
+| `DOTENV_SKIP_CHECKSUM=1` | install even if the download can't be verified (not recommended) |
+
+The download is always verified against the release's `SHA256SUMS`. If that
+file can't be downloaded, or no `sha256sum`/`shasum` is available, the script
+stops instead of installing an unverified binary.
+
+**busybox `wget` and TLS:** busybox `wget` only validates HTTPS certificates
+through a separate `ssl_client` program. Alpine has one; plain `busybox`
+images don't. Without it the download isn't authenticated, and the checksum
+doesn't help because it comes over the same connection. The script prints a
+warning when it detects this. In such images, install `curl`, or copy the
+binary in from a trusted build stage (see below).
 
 Or download an archive from the
 [releases page](https://github.com/nocive/dotenv-cli/releases):
 
 | OS      | Architectures                                | Archive                                    |
 |---------|----------------------------------------------|--------------------------------------------|
-| Linux   | x86_64, aarch64, armv7, i686, riscv64        | `dotenv-<arch>-unknown-linux-musl*.tar.gz` (static, any distribution) |
+| Linux   | x86_64, aarch64, armv7, armv6 (`arm`), i686, riscv64 | `dotenv-<arch>-unknown-linux-musl*.tar.gz` (static, any distribution) |
 | Linux   | x86_64, aarch64, armv7                       | `dotenv-<arch>-unknown-linux-gnu*.tar.gz` (glibc ≥ 2.17) |
 | macOS   | aarch64 (Apple silicon), x86_64              | `dotenv-<arch>-apple-darwin.tar.gz`        |
 | Windows | x86_64, aarch64                              | `dotenv-<arch>-pc-windows-msvc.zip`        |
 
 If you're not sure which Linux build to pick, use musl: it runs everywhere.
+Each archive holds a single `dotenv-<target>/` directory with the binary,
+`README.md` and `LICENSE`.
 
 ## Using in containers
 
@@ -53,6 +72,17 @@ ENTRYPOINT ["dotenv", "--"]
 CMD ["./server"]
 ```
 
+For images without a validating downloader (`busybox`, distroless,
+`scratch`), install it in a build stage and copy the binary:
+
+```dockerfile
+FROM alpine:3 AS dotenv
+RUN wget -qO- https://raw.githubusercontent.com/nocive/dotenv-cli/main/install.sh | DOTENV_INSTALL_DIR=/usr/local/bin sh
+
+FROM busybox:stable
+COPY --from=dotenv /usr/local/bin/dotenv /usr/local/bin/dotenv
+```
+
 Every release is tested in Alpine, busybox and Debian containers on x86_64,
 aarch64, armv7, i686 and riscv64, as root and as an unprivileged user on a
 read-only filesystem, before it is published.
@@ -60,8 +90,11 @@ read-only filesystem, before it is published.
 ## Usage
 
 ```
-dotenv [options] [--] <command> [args...]
+Usage: dotenv [options] [--] <command> [args...]
 
+Load environment variables from .env files, then run <command>.
+
+Options:
   -e <path>          load <path> instead of .env (repeatable; earlier files win)
   -c [environment]   cascade: load .env.<environment>.local, .env.local,
                      .env.<environment> and .env (relative to each -e path)
@@ -69,11 +102,15 @@ dotenv [options] [--] <command> [args...]
   -p <name>          print the value of <name> and exit
   -o, --override     values from files override existing environment variables
                      (later files then win over earlier ones; not with -c)
-  --no-expand        disable ${VAR} interpolation in .env values
-  -q, --quiet[=bool] when false, report each file loaded on stderr (default: true)
+  --no-expand        disable ${VAR} interpolation in .env values (--expand: enable)
+  -q, --quiet[=bool] when false, report each file loaded on stderr (default: true;
+                     --no-quiet is --quiet=false)
   --debug            print the files that would be loaded and the -v variables, then exit
   -h, --help         print this help
   -V, --version      print the version
+
+Short options can be combined (-oq) and take attached values (-e.env.local).
+Use `--` before the command so that its flags are never taken as dotenv options.
 ```
 
 ### Precedence
@@ -102,8 +139,12 @@ process, so it gets signals directly and its exit status is your exit
 status. On Windows the command runs as a child process and its exit code is
 forwarded.
 
-An executable file without a `#!` line is run with `/bin/sh`, as POSIX
-specifies. This works the same in the musl and glibc builds.
+An executable script without a `#!` line is run with `/bin/sh`, as POSIX
+specifies. A binary the system can't run (e.g. built for another
+architecture) is reported as an "exec format error" instead. This behaves
+the same in the musl and glibc builds.
+
+Argument errors print a single line, plus a pointer to `dotenv --help`.
 
 Option parsing stops at `--` or at the first argument that isn't an option,
 so `dotenv pytest -x` passes `-x` to pytest. Put `--` before the command
@@ -116,7 +157,7 @@ environment `make`).
 | Status | Meaning                                                              |
 |--------|----------------------------------------------------------------------|
 | 0      | `--help`, `--version`, `--debug` or `-p` succeeded                   |
-| 1      | invalid arguments, no command given, a `.env` file couldn't be read (unreadable, a directory, or not UTF-8), or a required variable (`${VAR:?msg}`) is missing |
+| 1      | invalid arguments, no command given, a `.env` file couldn't be read (unreadable, a directory, or not UTF-8), a value contains a NUL byte, or a required variable (`${VAR:?msg}`) is missing |
 | 126    | the command was found but couldn't be run (e.g. not executable)      |
 | 127    | the command wasn't found                                             |
 | other  | the command's own exit status (on Unix, the process *is* the command) |
@@ -130,11 +171,26 @@ export EXPORTED=works    # `export` prefix is allowed
 YAML_STYLE: also works
 EMPTY=
 SINGLE='literal, never interpolated: $HOME'
-DOUBLE="supports \n escapes and # inside quotes"
+DOUBLE="supports \n escapes, \"quotes\" and # inside quotes"
 BACKTICK=`can contain 'single' and "double" quotes`
 MULTILINE="first line
 second line"
+JSON='{"key": "value"}'
 ```
+
+Quoting rules:
+
+- **Single quotes and backticks** are fully literal: no escapes, and the
+  value ends at the first matching quote. Single-quoted values are also never
+  interpolated.
+- **Double quotes:** a backslash escapes the next character. `\"` is `"`,
+  `\\` is `\`, and `\n` / `\r` are a newline and a carriage return. Any other
+  `\c` is kept as written, so `"C:\dir"` needs no escaping. Backslashes in
+  front of `$` follow the interpolation rules below.
+- **Unquoted** values end at `#` (a comment) or at the end of the line, and
+  are trimmed.
+- Variable names are made of letters, digits, `_`, `.` and `-`. The same
+  names are accepted by `-v`.
 
 ### Interpolation
 
@@ -257,3 +313,7 @@ scripts/build.sh x86_64-unknown-linux-musl --stable # without nightly (~430 KB)
 The [release workflow](.github/workflows/release.yml) builds every target,
 smoke-tests those that can run on their build machine, and publishes a GitHub
 release with the archives and a `SHA256SUMS` file.
+
+## License
+
+[MIT](LICENSE)

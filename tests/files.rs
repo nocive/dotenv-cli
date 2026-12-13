@@ -78,3 +78,13 @@ fn errors_stop_before_running_the_command() {
         .run()
         .assert_error("not valid UTF-8");
 }
+
+#[test]
+fn nul_byte_in_a_value_is_an_error() {
+    let d = Dir::new(&[]);
+    d.write("nul.env", b"OK=1\nBAD=a\x00b\n");
+    let out = d
+        .dotenv(&["-e", "nul.env", "--", "dotenv-test-no-such-command"])
+        .run();
+    out.assert_error("dotenv: nul.env: BAD: value contains a NUL byte");
+}

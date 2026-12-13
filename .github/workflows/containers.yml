@@ -48,6 +48,13 @@ jobs:
             gnu: armv7-unknown-linux-gnueabihf
             installer: true
             qemu: true
+          # Raspberry Pi Zero / 1. The installer is not tested here: under
+          # QEMU `uname -m` reports armv7l, so it would pick the armv7 build.
+          - arch: armv6
+            runner: ubuntu-latest
+            platform: linux/arm/v6
+            musl: arm-unknown-linux-musleabihf
+            qemu: true
           # 32-bit x86 runs natively on the x86_64 runner. The installer is
           # not tested here: `uname -m` reports the 64-bit host kernel.
           - arch: i686
@@ -83,8 +90,9 @@ jobs:
         if: inputs.from-artifacts
         run: |
           for t in ${{ matrix.musl }} ${{ matrix.gnu }}; do
-            mkdir -p "dist/$t"
-            tar -xzf "artifacts/dotenv-$t.tar.gz" -C "dist/$t"
+            mkdir -p unpacked "dist/$t"
+            tar -xzf "artifacts/dotenv-$t.tar.gz" -C unpacked
+            cp "unpacked/dotenv-$t/dotenv" "dist/$t/dotenv"
           done
       - name: Build release binaries
         if: ${{ !inputs.from-artifacts }}
@@ -113,17 +121,29 @@ jobs:
           echo "highest glibc symbol version: $max"
           [ "$(printf '%s\n2.17\n' "$max" | sort -V | tail -1)" = 2.17 ]
 
+      # The installer test uses the release archive when testing a release,
+      # otherwise one packaged the same way by scripts/package.sh.
+      - name: Installer arguments
+        id: installer
+        if: matrix.installer
+        run: |
+          args="--installer ${{ matrix.musl }}"
+          if [ "${{ inputs.from-artifacts }}" = true ]; then
+            args="$args --archive artifacts/dotenv-${{ matrix.musl }}.tar.gz"
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
       - name: musl binary in Alpine
         run: >
           scripts/container-test.sh --platform ${{ matrix.platform }} --image alpine:3
           --binary dist/${{ matrix.musl }}/dotenv --tests dist-tests/${{ matrix.musl }}
-          ${{ matrix.installer && format('--installer {0}', matrix.musl) || '' }}
+          ${{ steps.installer.outputs.args }}
 
       - name: musl binary in busybox
         run: >
           scripts/container-test.sh --platform ${{ matrix.platform }} --image busybox:stable
           --binary dist/${{ matrix.musl }}/dotenv --tests dist-tests/${{ matrix.musl }}
-          ${{ matrix.installer && format('--installer {0}', matrix.musl) || '' }}
+          ${{ steps.installer.outputs.args }}
 
       - name: glibc binary in Debian
         if: matrix.gnu

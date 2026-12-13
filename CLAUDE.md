@@ -19,12 +19,17 @@ behavior changes.
   in code, comments, docs or tests. Describe behavior on its own
   terms.
 
+## License
+
+MIT (`LICENSE`). Release archives include it.
+
 ## Commands
 
 ```sh
 cargo test                                   # unit + integration tests
 cargo clippy --all-targets -- -D warnings    # CI fails on any warning
 cargo fmt --check                            # CI enforces rustfmt
+cargo +1.74 check --all-targets              # CI checks Cargo.toml's rust-version
 scripts/build.sh x86_64-unknown-linux-musl   # size-optimized release build -> dist/<target>/
 scripts/build.sh <target> --stable           # same, without nightly
 ```
@@ -73,6 +78,15 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
   that table, `src/expand.rs` docs and `tests/interpolation.rs`.
 - Exit codes: 1 usage/file errors, 126 not executable, 127 not found,
   otherwise the command's own status (on Unix the process *is* the command).
+- On Unix the command is run by `execve` directly (`src/main.rs`, `mod unix`),
+  not `Command::exec`: the PATH search and the `/bin/sh` fallback for
+  scripts without `#!` must be identical with glibc and musl. It must reset
+  SIGPIPE to the default before exec (Rust ignores it), which a test checks.
+- Quoting: single quotes and backticks have no escapes; in double quotes a
+  backslash escapes the next character, except runs before `$`, which are
+  left to `expand.rs`.
+- `install.sh` fails closed: no install without a verified checksum unless
+  `DOTENV_SKIP_CHECKSUM=1`.
 
 ## Testing conventions
 
@@ -93,7 +107,7 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
 
 `.github/workflows/containers.yml` (called by CI and, on the exact release
 archives, by the release workflow) runs per architecture (x86_64, aarch64
-native; armv7, riscv64 via QEMU; i686):
+native; armv7, armv6, riscv64 via QEMU; i686):
 
 1. `scripts/build-tests.sh <musl-target>` builds the test suite as static
    executables (`dist-tests/<target>/`) that run in any image.
@@ -102,14 +116,23 @@ native; armv7, riscv64 via QEMU; i686):
    uid 65534 on `--read-only`. It also checks dotenv as the entrypoint (the
    command is PID 1, `docker stop` delivers SIGTERM, exit status and stdin
    pass through), and `install.sh` with the image's own `curl`/`wget`
-   against a local mirror (`DOTENV_BASE_URL`), including a corrupted
-   download. `scripts/container/suite.sh` is what runs inside.
+   against a local mirror (`DOTENV_BASE_URL`) serving the release archive
+   (or one made by `scripts/package.sh`), including a corrupted download and
+   a missing `SHA256SUMS`. `scripts/container/suite.sh` is what runs inside.
 3. It also checks that musl binaries have no `INTERP`/`NEEDED` entries and
    that glibc binaries need glibc <= 2.17.
 
 Without Docker, the suite can be run in a real Alpine or busybox root
 filesystem with `unshare -r -m -p -f` + `chroot` (bind-mount `/dev`, mount
 `/proc`).
+
+## Packaging
+
+`scripts/package.sh <target> <binary> <out-dir>` makes the release archive:
+a single `dotenv-<target>/` directory with the binary, README.md and LICENSE
+(`.tar.gz`, `.zip` for Windows). The release workflow and the container
+installer test both use it. `install.sh` depends on that layout and on the
+archive names.
 
 ## Releasing
 

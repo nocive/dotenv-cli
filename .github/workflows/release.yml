@@ -25,6 +25,7 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, smoke: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest }
           - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest }
           - { target: i686-unknown-linux-musl, os: ubuntu-latest, smoke: true }
           - { target: riscv64gc-unknown-linux-musl, os: ubuntu-latest }
           # Linux, glibc (dynamically linked against glibc >= 2.17).
@@ -71,16 +72,8 @@ jobs:
 
       - name: Package
         run: |
-          t=${{ matrix.target }}
-          cp README.md dist/$t/
-          [ -f LICENSE ] && cp LICENSE dist/$t/
-          mkdir -p out
-          if [[ $t == *windows* ]]; then
-            (cd dist/$t && 7z a -tzip ../../out/dotenv-$t.zip .)
-          else
-            tar -C dist/$t -czf out/dotenv-$t.tar.gz .
-          fi
-          ls -l dist/$t out
+          scripts/package.sh ${{ matrix.target }} "$(ls dist/${{ matrix.target }}/dotenv*)" out
+          ls -l out
 
       - uses: actions/upload-artifact@v4
         with:

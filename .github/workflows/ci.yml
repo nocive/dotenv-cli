@@ -29,6 +29,20 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
+  # The minimum supported Rust version declared in Cargo.toml still builds.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the rust-version from Cargo.toml
+        id: msrv
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "Minimum supported Rust version: $msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked --all-targets
+
   # Exercises the release build path (nightly + build-std + zig) and reports
   # the binary size, so size regressions are visible on every PR.
   size:

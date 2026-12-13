@@ -71,7 +71,7 @@ fn options_require_values() {
 #[test]
 fn invalid_cli_variables_are_rejected() {
     let d = Dir::new(&[]);
-    for bad in ["NOEQUALS", "=value", "A-B=x", "A B=x", "A.B=x", ""] {
+    for bad in ["NOEQUALS", "=value", "A B=x", "A$=x", "A/B=x", ""] {
         d.dotenv(&["-v", bad, "-p", "A"])
             .run()
             .assert_error("invalid variable");
@@ -296,4 +296,87 @@ fn non_utf8_option_is_rejected() {
         .dotenv(&[OsStr::new("-v"), OsStr::from_bytes(b"A=\xff")])
         .run();
     out.assert_error("not valid UTF-8");
+}
+
+#[test]
+fn flags_do_not_take_values() {
+    let d = Dir::new(&[(".env", "A=1\nB=$A\n")]);
+    for flag in [
+        "--no-expand=false",
+        "--no-quiet=0",
+        "--debug=1",
+        "--help=x",
+        "-V=1",
+    ] {
+        d.dotenv(&[flag, "-p", "B"])
+            .run()
+            .assert_error("does not take a value");
+    }
+}
+
+#[test]
+fn combined_short_options() {
+    let d = Dir::new(&[("a.env", "A=file\nB=b\n"), (".env.dev", "C=dev\n")]);
+    assert_eq!(d.print_env(&["-oe", "a.env"], "A", &[("A", "env")]), "file");
+    assert_eq!(d.print_env(&["-oea.env"], "A", &[("A", "env")]), "file");
+    assert_eq!(d.print(&["-ea.env", "-vX=1"], "X"), "1");
+    assert_eq!(d.print(&["-cdev"], "C"), "dev");
+    assert_eq!(d.print(&["-qc", "dev"], "C"), "dev");
+    let out = d.dotenv(&["-ea.env", "-pB"]).run();
+    assert_eq!(out.stdout, "b\n");
+    let out = d.dotenv(&["-q=false", "-ea.env", "-pB"]).run();
+    assert!(
+        out.stderr.contains("injecting env (2) from a.env"),
+        "{out:?}"
+    );
+    d.dotenv(&["-oz"]).run().assert_error("unknown option `-z`");
+}
+
+#[test]
+fn cli_variable_names_follow_env_file_rules() {
+    let d = Dir::new(&[]);
+    assert_eq!(d.print(&["-v", "my.key=1"], "my.key"), "1");
+    assert_eq!(d.print(&["-v", "my-key=2"], "my-key"), "2");
+}
+
+#[test]
+fn errors_are_short() {
+    let d = Dir::new(&[]);
+    let out = d.dotenv(&["--bogus"]).run();
+    out.assert_error("dotenv: unknown option `--bogus`");
+    assert_eq!(
+        out.stderr,
+        "dotenv: unknown option `--bogus`\n\
+         Usage: dotenv [options] [--] <command> [args...]\n\
+         Try 'dotenv --help' for more information.\n"
+    );
+    let out = d.dotenv::<&str>(&[]).run();
+    out.assert_error("dotenv: no command given\nUsage: dotenv");
+    assert_eq!(out.stderr.lines().count(), 3, "{out:?}");
+}
+
+#[test]
+fn not_quiet_counts_only_applied_variables() {
+    let d = Dir::new(&[("a.env", "A=1\nB=2\nC=3\n"), ("b.env", "A=x\nD=4\n")]);
+    let out = d
+        .dotenv(&[
+            "--quiet=false",
+            "-e",
+            "a.env",
+            "-e",
+            "b.env",
+            "-v",
+            "C=cli",
+            "-p",
+            "A",
+        ])
+        .env("B", "inherited")
+        .run();
+    out.assert_code(0);
+    // a.env: A applied; B loses to the environment; C loses to -v.
+    // b.env: A loses to a.env; D applied.
+    assert_eq!(
+        out.stderr,
+        "[dotenv] injecting env (1) from a.env\n[dotenv] injecting env (1) from b.env\n"
+    );
 }

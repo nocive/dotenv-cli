@@ -87,7 +87,7 @@ fn double_quotes() {
     assert_eq!(value("A=\"tab\\tstays\"\n", "A"), "tab\\tstays");
     assert_eq!(
         value("A=\"escaped \\\"quote\\\"\"\n", "A"),
-        "escaped \\\"quote\\\""
+        "escaped \"quote\""
     );
     assert_eq!(value("A=   \"after spaces\"\n", "A"), "after spaces");
 }
@@ -168,4 +168,40 @@ fn unicode_values() {
 fn file_without_trailing_newline() {
     assert_eq!(value("A=1\nB=last", "B"), "last");
     assert_eq!(value("A=\"last\"", "A"), "last");
+}
+
+#[test]
+fn trailing_backslash_in_quotes_does_not_swallow_following_lines() {
+    let d = Dir::new(&[(
+        ".env",
+        "DOUBLE=\"C:\\\\dir\\\\\"\nSINGLE='end\\'\nBACK=`x\\`\nAFTER=still here\n",
+    )]);
+    assert_eq!(d.print(&[], "DOUBLE"), r"C:\dir\");
+    assert_eq!(d.print(&[], "SINGLE"), r"end\");
+    assert_eq!(d.print(&[], "BACK"), r"x\");
+    assert_eq!(d.print(&[], "AFTER"), "still here");
+}
+
+#[test]
+fn double_quote_escapes() {
+    let d = Dir::new(&[(
+        ".env",
+        r#"QUOTE="say \"hi\""
+BACKSLASH="a\\b"
+LITERAL_N="a\\nb"
+JSON="{\"key\": \"value\"}"
+"#,
+    )]);
+    assert_eq!(d.print(&[], "QUOTE"), r#"say "hi""#);
+    assert_eq!(d.print(&[], "BACKSLASH"), r"a\b");
+    assert_eq!(d.print(&[], "LITERAL_N"), r"a\nb");
+    assert_eq!(d.print(&[], "JSON"), r#"{"key": "value"}"#);
+}
+
+#[test]
+fn single_quotes_and_backticks_have_no_escapes() {
+    let d = Dir::new(&[(".env", "A='it\\'s'\nB=`a\\`\nC=c\n")]);
+    assert_eq!(d.print(&[], "A"), r"it\");
+    assert_eq!(d.print(&[], "B"), r"a\");
+    assert_eq!(d.print(&[], "C"), "c");
 }
