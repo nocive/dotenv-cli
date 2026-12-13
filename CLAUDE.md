@@ -82,6 +82,9 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
   not `Command::exec`: the PATH search and the `/bin/sh` fallback for
   scripts without `#!` must be identical with glibc and musl. It must reset
   SIGPIPE to the default before exec (Rust ignores it), which a test checks.
+  Rust ignores SIGPIPE before `main`, so dotenv can't see what the parent
+  wanted: the command always starts with the default SIGPIPE handling, even
+  if the parent ignored it (e.g. `trap '' PIPE`). This is accepted.
 - Quoting: single quotes and backticks have no escapes; in double quotes a
   backslash escapes the next character, except runs before `$`, which are
   left to `expand.rs`.

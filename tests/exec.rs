@@ -288,6 +288,14 @@ mod unix {
     }
 
     #[test]
+    fn empty_command_name_is_not_found() {
+        let d = Dir::new(&[]);
+        let out = d.dotenv(&["--", ""]).run();
+        out.assert_code(127);
+        assert_eq!(out.stderr, "dotenv: : command not found\n");
+    }
+
+    #[test]
     fn binary_for_another_architecture_is_not_run_with_sh() {
         let d = Dir::new(&[]);
         // An ELF header the kernel can't run: `exec` fails with ENOEXEC,

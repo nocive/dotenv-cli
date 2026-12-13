@@ -362,7 +362,7 @@ mod unix {
         let err = failed
             .or(denied)
             .or(not_found)
-            .unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "command not found"));
 
         eprintln!("dotenv: {}: {err}", program.to_string_lossy());
         process::exit(if err.kind() == io::ErrorKind::NotFound {
