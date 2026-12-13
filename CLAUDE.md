@@ -81,6 +81,35 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
 - Prefer `Dir::print(args, name)` (runs with `-p`) for cross-platform
   assertions; put tests that run real commands in `tests/exec.rs`, under the
   `unix` or `windows` module.
+- Tests must also pass inside minimal containers (busybox, Alpine,
+  debian-slim), as root and as an unprivileged user on a read-only root
+  filesystem with only `/tmp` writable. In commands the tests run, use only
+  POSIX `sh` and its built-ins (e.g. `kill`), and `cat`/`touch`/`printf`.
+  Write only under the temp dir.
+- `DOTENV_TEST_BIN=/path/to/dotenv cargo test --tests` runs the suite against
+  another binary, e.g. a release build from `scripts/build.sh`.
+
+## Container tests
+
+`.github/workflows/containers.yml` (called by CI and, on the exact release
+archives, by the release workflow) runs per architecture (x86_64, aarch64
+native; armv7, riscv64 via QEMU; i686):
+
+1. `scripts/build-tests.sh <musl-target>` builds the test suite as static
+   executables (`dist-tests/<target>/`) that run in any image.
+2. `scripts/container-test.sh` runs them in `alpine:3` and `busybox:stable`
+   (musl binary) and `debian:stable-slim` (glibc binary): as root, then as
+   uid 65534 on `--read-only`. It also checks dotenv as the entrypoint (the
+   command is PID 1, `docker stop` delivers SIGTERM, exit status and stdin
+   pass through), and `install.sh` with the image's own `curl`/`wget`
+   against a local mirror (`DOTENV_BASE_URL`), including a corrupted
+   download. `scripts/container/suite.sh` is what runs inside.
+3. It also checks that musl binaries have no `INTERP`/`NEEDED` entries and
+   that glibc binaries need glibc <= 2.17.
+
+Without Docker, the suite can be run in a real Alpine or busybox root
+filesystem with `unshare -r -m -p -f` + `chroot` (bind-mount `/dev`, mount
+`/proc`).
 
 ## Releasing
 

@@ -1,5 +1,9 @@
 //! Helpers shared by the integration tests: a temporary working directory
 //! with `.env` files, and a builder to run the `dotenv` binary in it.
+//!
+//! The binary under test is the one Cargo builds, unless `DOTENV_TEST_BIN`
+//! names another one: CI uses that to run the suite against the release
+//! binaries inside containers (see `scripts/container-test.sh`).
 #![allow(dead_code)]
 
 use std::ffi::OsStr;
@@ -53,7 +57,7 @@ impl Dir {
 
     /// A `dotenv` invocation in this directory with the given arguments.
     pub fn dotenv<S: AsRef<OsStr>>(&self, args: &[S]) -> Run {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dotenv"));
+        let mut cmd = Command::new(binary());
         cmd.current_dir(&self.path).args(args).env_clear();
         for k in KEEP {
             if let Some(v) = std::env::var_os(k) {
@@ -160,4 +164,11 @@ impl Out {
 
 pub fn path_str(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+/// The `dotenv` binary under test.
+pub fn binary() -> PathBuf {
+    std::env::var_os("DOTENV_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_dotenv")))
 }

@@ -8,6 +8,8 @@
 #   DOTENV_INSTALL_DIR  where to put the binary (default: /usr/local/bin as
 #                       root, ~/.local/bin otherwise)
 #   DOTENV_LIBC         Linux only: musl (default, fully static) or gnu
+#   DOTENV_BASE_URL     download from this URL instead of GitHub releases
+#                       (a mirror holding the release files)
 set -eu
 
 REPO="nocive/dotenv-cli"
@@ -47,7 +49,9 @@ case "$(uname -s)" in
   *) err "unsupported OS: $(uname -s); download a release manually from https://github.com/$REPO/releases" ;;
 esac
 
-if [ "$VERSION" = latest ]; then
+if [ -n "${DOTENV_BASE_URL:-}" ]; then
+  base="${DOTENV_BASE_URL%/}"
+elif [ "$VERSION" = latest ]; then
   base="https://github.com/$REPO/releases/latest/download"
 else
   base="https://github.com/$REPO/releases/download/$VERSION"

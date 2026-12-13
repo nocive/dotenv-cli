@@ -21,8 +21,9 @@ curl -fsSL https://raw.githubusercontent.com/nocive/dotenv-cli/main/install.sh |
 
 The script installs to `~/.local/bin` (or `/usr/local/bin` as root). You can
 set `DOTENV_INSTALL_DIR`, `DOTENV_VERSION=v0.1.0`, or `DOTENV_LIBC=gnu` to
-change the defaults. It verifies the download against the release's
-`SHA256SUMS`.
+change the defaults, or `DOTENV_BASE_URL` to download from a mirror of the
+release files. It verifies the download against the release's `SHA256SUMS`,
+and works with either `curl` or `wget`, including busybox `wget`.
 
 Or download an archive from the
 [releases page](https://github.com/nocive/dotenv-cli/releases):
@@ -35,6 +36,26 @@ Or download an archive from the
 | Windows | x86_64, aarch64                              | `dotenv-<arch>-pc-windows-msvc.zip`        |
 
 If you're not sure which Linux build to pick, use musl: it runs everywhere.
+
+## Using in containers
+
+The musl builds are fully static, so they run on any Linux image: Alpine,
+busybox, Debian, distroless or `scratch`. As the entrypoint, `dotenv` execs
+the command, so the command becomes PID 1 and receives `docker stop`'s
+SIGTERM directly:
+
+```dockerfile
+FROM alpine:3
+RUN wget -qO- https://raw.githubusercontent.com/nocive/dotenv-cli/main/install.sh | DOTENV_INSTALL_DIR=/usr/local/bin sh
+COPY .env /app/.env
+WORKDIR /app
+ENTRYPOINT ["dotenv", "--"]
+CMD ["./server"]
+```
+
+Every release is tested in Alpine, busybox and Debian containers on x86_64,
+aarch64, armv7, i686 and riscv64, as root and as an unprivileged user on a
+read-only filesystem, before it is published.
 
 ## Usage
 
@@ -80,6 +101,9 @@ On Unix, `dotenv` `exec`s the command: the command replaces the `dotenv`
 process, so it gets signals directly and its exit status is your exit
 status. On Windows the command runs as a child process and its exit code is
 forwarded.
+
+An executable file without a `#!` line is run with `/bin/sh`, as POSIX
+specifies. This works the same in the musl and glibc builds.
 
 Option parsing stops at `--` or at the first argument that isn't an option,
 so `dotenv pytest -x` passes `-x` to pytest. Put `--` before the command

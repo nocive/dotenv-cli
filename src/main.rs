@@ -218,13 +218,60 @@ fn main() {
 #[cfg(unix)]
 fn run(mut cmd: Command, program: &OsString) -> ! {
     use std::os::unix::process::CommandExt;
-    let err = cmd.exec();
+    let mut err = cmd.exec();
+
+    // An executable file without a `#!` line: run it with /bin/sh, as POSIX
+    // `execvp` does. glibc already does this inside `exec`, musl does not;
+    // doing it here makes every build behave the same.
+    const ENOEXEC: i32 = 8; // the same on Linux, macOS and the BSDs
+    if err.raw_os_error() == Some(ENOEXEC) {
+        if let Some(path) = find_program(&cmd, program) {
+            let mut sh = Command::new("/bin/sh");
+            sh.arg(path).args(cmd.get_args());
+            for (k, v) in cmd.get_envs() {
+                if let Some(v) = v {
+                    sh.env(k, v);
+                }
+            }
+            err = sh.exec();
+        }
+    }
+
     eprintln!("dotenv: {}: {err}", program.to_string_lossy());
     process::exit(if err.kind() == io::ErrorKind::NotFound {
         127
     } else {
         126
     });
+}
+
+/// The file `exec` ran for `program`: `program` itself if it contains a `/`,
+/// otherwise the first executable file named `program` in the command's PATH.
+#[cfg(unix)]
+fn find_program(cmd: &Command, program: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    if program.as_bytes().contains(&b'/') {
+        return Some(program.into());
+    }
+    let path = match cmd.get_envs().find(|(k, _)| *k == "PATH") {
+        Some((_, v)) => v.map(std::ffi::OsStr::to_os_string),
+        None => env::var_os("PATH"),
+    }
+    // The default musl uses when PATH is unset.
+    .unwrap_or_else(|| "/usr/local/bin:/bin:/usr/bin".into());
+
+    path.as_bytes()
+        .split(|&c| c == b':')
+        .map(|dir| match dir {
+            b"" => Path::new(".").join(program),
+            dir => Path::new(std::ffi::OsStr::from_bytes(dir)).join(program),
+        })
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Windows has no exec: run the command as a child and forward its exit code.

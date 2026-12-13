@@ -51,3 +51,8 @@ jobs:
         run: |
           size=$(stat -c %s dist/x86_64-unknown-linux-musl/dotenv)
           echo "x86_64-unknown-linux-musl binary: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The release binaries, tested inside Alpine, busybox and Debian containers
+  # on every Linux architecture we ship.
+  containers:
+    uses: ./.github/workflows/containers.yml

@@ -182,8 +182,9 @@ mod unix {
         let mut line = String::new();
         stdout.read_line(&mut line).unwrap();
         assert_eq!(line, "ready\n");
-        let killed = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
+        // The shell's built-in kill: minimal images may not ship /bin/kill.
+        let killed = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {}", child.id())])
             .status()
             .unwrap();
         assert!(killed.success());
@@ -194,9 +195,65 @@ mod unix {
     }
 
     fn script(d: &Dir, name: &str, body: &str, mode: u32) -> std::path::PathBuf {
-        let p = d.write(name, format!("#!/bin/sh\n{body}\n"));
+        raw_script(d, name, &format!("#!/bin/sh\n{body}\n"), mode)
+    }
+
+    fn raw_script(d: &Dir, name: &str, content: &str, mode: u32) -> std::path::PathBuf {
+        let p = d.write(name, content);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         p
+    }
+
+    #[test]
+    fn scripts_without_shebang_run_with_bin_sh() {
+        let d = Dir::new(&[(".env", "WHO=plain\n")]);
+        raw_script(
+            &d,
+            "plain.sh",
+            "echo \"$WHO script: $1 $2\"\nexit 5\n",
+            0o755,
+        );
+        let out = d.dotenv(&["--", "./plain.sh", "a b", "c"]).run();
+        out.assert_code(5);
+        assert_eq!(out.stdout, "plain script: a b c\n");
+
+        // Found through PATH, including a PATH set in the .env file.
+        raw_script(
+            &d,
+            "bin/dotenv-test-plain",
+            "echo \"from path $WHO\"\n",
+            0o755,
+        );
+        let bin = d.path.join("bin");
+        d.write(
+            ".env",
+            format!("WHO=plain\nPATH={}:$PATH\n", path_str(&bin)),
+        );
+        let out = d.dotenv(&["-o", "--", "dotenv-test-plain"]).run();
+        out.assert_code(0);
+        assert_eq!(out.stdout, "from path plain\n");
+    }
+
+    #[test]
+    fn non_executable_script_without_shebang_still_exits_126() {
+        let d = Dir::new(&[]);
+        raw_script(&d, "plain.sh", "echo nope\n", 0o644);
+        d.dotenv(&["--", "./plain.sh"]).run().assert_code(126);
+    }
+
+    #[test]
+    fn works_with_an_empty_environment() {
+        // Minimal container images may start with almost nothing set,
+        // not even PATH: commands are then looked up in the default path.
+        let d = Dir::new(&[(".env", "FOO=bar\n")]);
+        let mut run = d.dotenv(&["--", "sh", "-c", "printf '%s' \"$FOO\""]);
+        run.cmd.env_clear();
+        let out = run.run();
+        out.assert_code(0);
+        assert_eq!(out.stdout, "bar");
+        let mut run = d.dotenv(&["-p", "FOO"]);
+        run.cmd.env_clear();
+        assert_eq!(run.run().stdout, "bar\n");
     }
 
     #[test]
