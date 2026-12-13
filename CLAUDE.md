@@ -103,6 +103,11 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
   filesystem with only `/tmp` writable. In commands the tests run, use only
   POSIX `sh` and its built-ins (e.g. `kill`), and `cat`/`touch`/`printf`.
   Write only under the temp dir.
+- Write test files with `Dir::write` / `Dir::new` and start every process
+  with `common::spawn` (or `Run::run`), never `Command::spawn`/`output`/
+  `status` directly: they share a lock that keeps a parallel test's child
+  from inheriting a script still open for writing, which makes running it
+  fail with "Text file busy" (ETXTBSY), intermittently.
 - `DOTENV_TEST_BIN=/path/to/dotenv cargo test --tests` runs the suite against
   another binary, e.g. a release build from `scripts/build.sh`.
 

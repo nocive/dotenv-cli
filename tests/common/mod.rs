@@ -10,8 +10,24 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{PoisonError, RwLock};
+
+/// Writing files and starting processes must not overlap. Tests run in
+/// parallel threads of one process: a child started while another thread
+/// has a file open for writing inherits that descriptor until it execs, and
+/// if the file is a script a test is about to run, running it fails with
+/// "Text file busy" (ETXTBSY). Writes hold this lock exclusively; starting
+/// a process shares it, and `spawn` returns once the child has exec'd, by
+/// which point it no longer holds any inherited descriptor.
+static FILES: RwLock<()> = RwLock::new(());
+
+/// Starts `cmd`. Every process a test starts must go through this.
+pub fn spawn(cmd: &mut Command) -> Child {
+    let _guard = FILES.read().unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn().expect("spawn")
+}
 
 /// Variables kept from the test runner's environment; everything else is
 /// cleared so results don't depend on the shell the tests run in.
@@ -51,6 +67,7 @@ impl Dir {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).unwrap();
         }
+        let _guard = FILES.write().unwrap_or_else(PoisonError::into_inner);
         fs::write(&p, content).unwrap();
         p
     }
@@ -118,7 +135,7 @@ impl Run {
         } else {
             Stdio::null()
         });
-        let mut child = self.cmd.spawn().expect("spawn dotenv");
+        let mut child = spawn(&mut self.cmd);
         if let Some(data) = self.stdin.take() {
             child.stdin.take().unwrap().write_all(&data).unwrap();
         }
