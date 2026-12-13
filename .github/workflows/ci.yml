@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+        if: runner.os == 'Linux'
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # The minimum supported Rust version declared in Cargo.toml still builds.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the rust-version from Cargo.toml
+        id: msrv
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "Minimum supported Rust version: $msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked --all-targets
+
+  # Exercises the release build path (nightly + build-std + zig) and reports
+  # the binary size, so size regressions are visible on every PR.
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build
+        run: scripts/build.sh x86_64-unknown-linux-musl
+      - name: Smoke test
+        run: |
+          printf 'A=1\nB=${A}-ok\n' > "$RUNNER_TEMP/.env"
+          test "$(dist/x86_64-unknown-linux-musl/dotenv -e "$RUNNER_TEMP/.env" -- sh -c 'echo $B')" = "1-ok"
+      - name: Report size
+        run: |
+          size=$(stat -c %s dist/x86_64-unknown-linux-musl/dotenv)
+          echo "x86_64-unknown-linux-musl binary: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The release binaries, tested inside Alpine, busybox and Debian containers
+  # on every Linux architecture we ship.
+  containers:
+    uses: ./.github/workflows/containers.yml

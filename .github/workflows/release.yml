@@ -1,0 +1,134 @@
+name: Release
+
+# Builds all targets, tests them, and publishes them as a GitHub release.
+# Runs when:
+# - auto-release.yml calls it after a version bump lands on main (it passes
+#   the tag to create and the commit to release);
+# - a tag like `v0.1.0` (matching the version in Cargo.toml) is pushed;
+# - started by hand (workflow_dispatch): a dry run, nothing is published.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to create and publish, e.g. v0.2.0
+        type: string
+        required: true
+      ref:
+        description: Commit to build and tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The release tag: given by auto-release.yml, or the pushed tag. Empty for
+  # a dry run.
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux, static (musl): run on any distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, smoke: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest }
+          - { target: i686-unknown-linux-musl, os: ubuntu-latest, smoke: true }
+          - { target: riscv64gc-unknown-linux-musl, os: ubuntu-latest }
+          # Linux, glibc (dynamically linked against glibc >= 2.17).
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, smoke: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest }
+          - { target: armv7-unknown-linux-gnueabihf, os: ubuntu-latest }
+          # macOS
+          - { target: aarch64-apple-darwin, os: macos-latest, smoke: true }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # Windows
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, smoke: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Check tag matches Cargo.toml version
+        if: env.TAG != ''
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$TAG" || { echo "::error::tag $TAG != Cargo.toml v$version"; exit 1; }
+
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build
+        run: scripts/build.sh ${{ matrix.target }}
+
+      - name: Smoke test
+        if: matrix.smoke
+        run: |
+          bin=$(ls dist/${{ matrix.target }}/dotenv*)
+          printf 'A=1\nB=${A}-ok\n' > smoke.env
+          test "$("$bin" -e smoke.env -p B | tr -d '\r')" = "1-ok"
+          "$bin" --version
+
+      - name: Package
+        run: |
+          scripts/package.sh ${{ matrix.target }} "$(ls dist/${{ matrix.target }}/dotenv*)" out
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotenv-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  # Test the exact archives built above inside containers before publishing.
+  containers:
+    needs: build
+    uses: ./.github/workflows/containers.yml
+    with:
+      from-artifacts: true
+      ref: ${{ inputs.ref }}
+
+  release:
+    needs: [build, containers]
+    if: inputs.tag || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd out
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      # Creates the tag (at `ref`) if it doesn't exist yet.
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ inputs.ref || github.sha }}
+          files: out/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

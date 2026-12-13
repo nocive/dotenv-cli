@@ -1,0 +1,26 @@
+[package]
+name = "dotenv-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Load environment variables from .env files and run a command. Tiny, static, dependency-free."
+license = "MIT"
+readme = "README.md"
+categories = ["command-line-utilities"]
+keywords = ["dotenv", "env", "cli", "environment"]
+
+[[bin]]
+name = "dotenv"
+path = "src/main.rs"
+
+# Intentionally no dependencies: every crate adds binary size.
+[dependencies]
+
+[profile.release]
+opt-level = "z"     # optimize for size
+lto = true          # whole-program optimization, drops unused code
+codegen-units = 1   # better optimization at the cost of build time
+panic = "abort"     # no unwinding machinery
+strip = true        # strip symbols and debug info
+debug = false
+incremental = false

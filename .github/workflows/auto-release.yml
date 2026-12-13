@@ -1,0 +1,58 @@
+name: Auto release
+
+# Releasing is a merged version bump: when CI passes on a push to main and
+# the version in Cargo.toml has no `v<version>` tag yet, build, test and
+# publish that commit as release v<version>. The release step creates the
+# tag only once everything has passed, so a failed release leaves no tag
+# behind: re-run it, or push a fix (the next green push to main retries).
+#
+# Pushing a `v*` tag by hand still works too (release.yml runs on it).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One release decision at a time, in push order; never cancel a release.
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Is this version released yet?
+        id: version
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag is already released, nothing to do."
+          else
+            echo "$tag is not released yet: releasing $SHA as $tag."
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+      ref: ${{ github.event.workflow_run.head_sha }}
