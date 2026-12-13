@@ -36,7 +36,12 @@ impl Resolver<'_> {
             return Some(v.clone());
         }
         if let Some(i) = self.vars.iter().position(|v| v.key == name) {
-            return Some(self.resolve(i));
+            // While a variable is being resolved, references to it (e.g.
+            // `PATH=/x:$PATH`, or a cycle through other variables) see the
+            // inherited value instead.
+            if !matches!(self.state[i], State::InProgress) {
+                return Some(self.resolve(i));
+            }
         }
         env::var_os(name).map(|v| v.to_string_lossy().into_owned())
     }
@@ -44,7 +49,6 @@ impl Resolver<'_> {
     fn resolve(&mut self, i: usize) -> String {
         match &self.state[i] {
             State::Done(v) => return v.clone(),
-            // A reference cycle (A=$B, B=$A): break it with an empty value.
             State::InProgress => return String::new(),
             State::Raw => {}
         }
@@ -66,7 +70,7 @@ fn fail(msg: &str) -> ! {
     process::exit(1);
 }
 
-/// Reads all files and applies dotenv-cli's precedence rules.
+/// Reads all files and applies the precedence rules.
 ///
 /// Without override: the inherited environment wins, then the first file
 /// defining a key. With override: the last file defining a key wins over

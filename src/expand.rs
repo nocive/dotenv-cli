@@ -1,7 +1,6 @@
 //! Variable interpolation for `.env` values.
 //!
-//! Supported syntax (a subset of POSIX parameter expansion, matching what
-//! `dotenv-expand` supports):
+//! Supported syntax (a subset of POSIX parameter expansion):
 //!
 //! | syntax          | result                                           |
 //! |-----------------|--------------------------------------------------|
@@ -11,9 +10,12 @@
 //! | `${VAR:+alt}`   | `alt` if `VAR` is set and non-empty, else empty  |
 //! | `${VAR+alt}`    | `alt` if `VAR` is set, else empty                |
 //! | `\$`            | a literal `$`                                    |
+//! | `\\$VAR`        | a literal `\` followed by the value of `VAR`     |
 //!
 //! `def` / `alt` are themselves expanded, so `${A:-${B:-x}}` works.
-//! Anything that does not parse as one of the above is kept verbatim.
+//! Backslashes are only special in front of `$`; elsewhere they are kept.
+//! Anything that does not parse as one of the above is kept verbatim,
+//! including unsupported forms like `${VAR:=x}`, `${#VAR}` and `$(cmd)`.
 
 /// Expands `value`, resolving variable names through `lookup`.
 pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> String {
@@ -35,12 +37,23 @@ pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> St
         }
 
         if b[i] == b'\\' {
-            if i + 1 < len && b[i + 1] == b'$' {
-                out.push('$');
-                i += 2;
+            // A run of backslashes is only special right before a `$`:
+            // each pair is one literal backslash, and an odd one out
+            // escapes the `$`. Elsewhere (e.g. `C:\dir`, `\\host\share`)
+            // backslashes are kept as they are.
+            let run = b[i..].iter().take_while(|&&c| c == b'\\').count();
+            let next = i + run;
+            if next < len && b[next] == b'$' {
+                out.extend(std::iter::repeat('\\').take(run / 2));
+                if run % 2 == 1 {
+                    out.push('$');
+                    i = next + 1;
+                } else {
+                    i = next;
+                }
             } else {
-                out.push('\\');
-                i += 1;
+                out.push_str(&value[i..next]);
+                i = next;
             }
             continue;
         }
@@ -172,6 +185,42 @@ mod tests {
         assert_eq!(ex("${EMPTY:+alt}"), "");
         assert_eq!(ex("${EMPTY+alt}"), "alt");
         assert_eq!(ex("${MISSING+alt}"), "");
+    }
+
+    #[test]
+    fn backslash_runs_before_dollar() {
+        assert_eq!(ex(r"\$A"), "$A");
+        assert_eq!(ex(r"\\$A"), r"\alpha");
+        assert_eq!(ex(r"\\\$A"), r"\$A");
+        assert_eq!(ex(r"\\\\$A"), r"\\alpha");
+        assert_eq!(ex(r"\\${A}"), r"\alpha");
+        assert_eq!(ex(r"x\\"), r"x\\");
+        assert_eq!(ex(r"\\host\share\$A"), r"\\host\share$A");
+        assert_eq!(ex(r"\\host\share\\$A"), r"\\host\share\alpha");
+    }
+
+    #[test]
+    fn nesting() {
+        assert_eq!(ex("${A:+[${A}]}"), "[alpha]");
+        assert_eq!(ex("${A:+x-${MISSING:-y}}"), "x-y");
+        assert_eq!(ex("${MISSING:-{braces}}"), "{braces}");
+        assert_eq!(ex("${MISSING:-a}b}"), "ab}");
+    }
+
+    #[test]
+    fn unsupported_forms_are_kept() {
+        for s in [
+            "${A:=x}",
+            "${A=x}",
+            "${A:?err}",
+            "${#A}",
+            "${A:1:2}",
+            "${A/a/b}",
+            "$(echo hi)",
+            "`echo`",
+        ] {
+            assert_eq!(ex(s), s);
+        }
     }
 
     #[test]

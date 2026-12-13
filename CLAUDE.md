@@ -1,0 +1,84 @@
+# CLAUDE.md
+
+`dotenv` is a tiny, static, dependency-free CLI that loads variables from
+`.env` files (with `${VAR}` interpolation) and then runs a command. The
+README is the user-facing spec of the interface; keep it in sync with
+behavior changes.
+
+## Hard constraints
+
+- **No crate dependencies.** `[dependencies]` stays empty: every crate adds
+  binary size. Write small things by hand (the parser, interpolation and
+  argument parsing all are).
+- **Binary size is a feature.** Release builds are ~90 KB (static musl). Avoid
+  pulling in heavy std machinery (`{:?}` Debug formatting in non-test code,
+  regex-like generality, large tables). Check the size after significant
+  changes (see below); the CI `size` job reports it on every PR.
+- **No runtime OS dependencies.** Linux musl builds must stay fully static.
+- **Don't reference or compare against other dotenv tools or packages**
+  in code, comments, docs or tests. Describe behavior on its own
+  terms.
+
+## Commands
+
+```sh
+cargo test                                   # unit + integration tests
+cargo clippy --all-targets -- -D warnings    # CI fails on any warning
+cargo fmt --check                            # CI enforces rustfmt
+scripts/build.sh x86_64-unknown-linux-musl   # size-optimized release build -> dist/<target>/
+scripts/build.sh <target> --stable           # same, without nightly
+```
+
+`scripts/build.sh` uses a **pinned nightly** (`NIGHTLY` in the script) with
+`-Zbuild-std` and `-Cpanic=immediate-abort`. These flags are unstable and get
+renamed between nightlies, so bump the pin deliberately and check the build
+still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
+(`pip install ziglang cargo-zigbuild`); glibc targets link against glibc 2.17.
+
+## Layout
+
+- `src/main.rs`: loads files (precedence rules in `load`), resolves
+  interpolation lazily (`Resolver`), then runs the command (`run`: `exec` on
+  Unix, spawn and forward the exit code on Windows).
+- `src/args.rs`: hand-written option parser and `USAGE` text. Options are
+  only parsed before the command; `-c` takes an optional value.
+- `src/parse.rs`: `.env` parser (quotes, multiline, comments, `export`, BOM,
+  CRLF). Marks single-quoted values as non-interpolated.
+- `src/expand.rs`: `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+a}`,
+  `${VAR+a}`, `\$`.
+- `tests/*.rs`: integration tests against the real binary, one file per
+  area (options, precedence, syntax, interpolation, exec, files), sharing
+  `tests/common/mod.rs`. Each test runs `dotenv` in its own temp dir with a
+  cleared environment (only `PATH` and Windows essentials are kept).
+
+## Behavior invariants (all covered by tests)
+
+- Precedence, highest first: `-v`, inherited environment, first file
+  defining the key. With `-o`: `-v`, then the **last** file, then the
+  environment. Within a file the last definition wins. `-c` and `-o` conflict.
+- Cascade order for `-c env` per base path: `.env.local` variants first:
+  `<p>.env.local`, `<p>.local`, `<p>.env`, `<p>`.
+- Missing files are skipped silently; unreadable, directory or non-UTF-8
+  files exit 1 before running anything.
+- Only file values are interpolated (not inherited or `-v` values); single
+  quotes are literal; a self-reference/cycle sees the inherited value.
+  Backslashes are only special before `$`; unsupported forms are kept
+  verbatim. `$(command)` must never execute anything.
+- Exit codes: 1 usage/file errors, 126 not executable, 127 not found,
+  otherwise the command's own status (on Unix the process *is* the command).
+
+## Testing conventions
+
+- Every behavior change needs an integration test in the matching
+  `tests/*.rs` file; unit tests in `src/` cover parser and expansion details.
+- Prefer `Dir::print(args, name)` (runs with `-p`) for cross-platform
+  assertions; put tests that run real commands in `tests/exec.rs`, under the
+  `unix` or `windows` module.
+
+## Releasing
+
+Bump `version` in `Cargo.toml` (and `Cargo.lock` via `cargo check`), commit,
+then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds
+all targets, smoke-tests the runnable ones, and publishes archives named
+`dotenv-<target>.tar.gz` / `.zip` plus `SHA256SUMS`. `install.sh` depends
+on those exact names, so keep them stable.

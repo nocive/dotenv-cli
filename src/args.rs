@@ -1,4 +1,4 @@
-//! Command-line parsing, mirroring the `dotenv-cli` npm package.
+//! Command-line parsing.
 //!
 //! Options are only recognized before the command: parsing stops at `--` or
 //! at the first argument that is not an option, so the command's own flags
@@ -143,8 +143,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(argv: I) -> Result<Args, String> 
             "-v" => args.vars.push(parse_var(&utf8(value(&mut it)?)?)?),
             "-p" => args.print = Some(utf8(value(&mut it)?)?),
             "-c" => {
-                // Optional value, like minimist: the next argument is taken
-                // as the environment name unless it looks like an option.
+                // Optional value: the next argument is taken as the
+                // environment name unless it looks like an option.
                 let env = match inline {
                     Some(v) => Some(v.to_owned()),
                     None => match it.peek() {

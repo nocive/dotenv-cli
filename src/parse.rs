@@ -1,5 +1,4 @@
-//! `.env` file parser, compatible with the format accepted by the `dotenv`
-//! npm package (which `dotenv-cli` uses):
+//! `.env` file parser. Supported syntax:
 //!
 //! * `KEY=value`, `export KEY=value`, `KEY: value`
 //! * keys made of `[A-Za-z0-9_.-]`
@@ -7,9 +6,8 @@
 //! * `'single'`, `"double"` and `` `backtick` `` quoted values, which may span
 //!   multiple lines; in double quotes `\n` and `\r` are turned into newlines
 //! * a repeated key: the last one in the file wins (handled by the caller)
-//!
-//! Extension over `dotenv`: single-quoted values are marked as literal, so
-//! they are never interpolated (same as in a POSIX shell).
+//! * single-quoted values are marked as literal, so they are never
+//!   interpolated (as in a POSIX shell)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -28,6 +26,7 @@ fn is_blank(b: u8) -> bool {
 }
 
 pub fn parse(src: &str) -> Vec<Entry> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let src = if src.contains('\r') {
         src.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -225,6 +224,14 @@ mod tests {
         assert_eq!(
             e.iter().map(|e| e.expand).collect::<Vec<_>>(),
             vec![false, true, true]
+        );
+    }
+
+    #[test]
+    fn byte_order_mark() {
+        assert_eq!(
+            kv("\u{feff}A=1\nB=2"),
+            vec![("A".into(), "1".into()), ("B".into(), "2".into())]
         );
     }
 

@@ -1,12 +1,11 @@
 # dotenv-cli
 
-Load environment variables from `.env` files, then run a command. It is a
-drop-in replacement for the [`dotenv-cli`](https://www.npmjs.com/package/dotenv-cli)
-npm package, shipped as a single ~90 KB binary with no runtime dependencies:
-no Node.js, and on Linux not even a libc (static musl builds).
+Load environment variables from `.env` files, then run a command. It ships
+as a single ~90 KB binary with no runtime dependencies: on Linux not even a
+libc (static musl builds).
 
 ```sh
-dotenv -- npm start
+dotenv -- make run
 dotenv -e .env.test -- pytest -x
 dotenv -c production -- ./server
 dotenv -p DATABASE_URL
@@ -80,13 +79,23 @@ loads `config/app.env.local` and `config/app.env`.
 On Unix, `dotenv` `exec`s the command: the command replaces the `dotenv`
 process, so it gets signals directly and its exit status is your exit
 status. On Windows the command runs as a child process and its exit code is
-forwarded. If the command can't be found, `dotenv` exits with 127.
+forwarded.
 
 Option parsing stops at `--` or at the first argument that isn't an option,
-so `dotenv npm test -- --watch` passes `--watch` to npm. Put `--` before the
-command anyway: it makes the intent explicit, and `-c` would otherwise take a
-following word as the environment name (`dotenv -c npm start` means
-environment `npm`).
+so `dotenv pytest -x` passes `-x` to pytest. Put `--` before the command
+anyway: it makes the intent explicit, and `-c` would otherwise take a
+following word as the environment name (`dotenv -c make run` means
+environment `make`).
+
+### Exit status
+
+| Status | Meaning                                                              |
+|--------|----------------------------------------------------------------------|
+| 0      | `--help`, `--version`, `--debug` or `-p` succeeded                   |
+| 1      | invalid arguments, no command given, or a `.env` file couldn't be read (unreadable, a directory, or not UTF-8) |
+| 126    | the command was found but couldn't be run (e.g. not executable)      |
+| 127    | the command wasn't found                                             |
+| other  | the command's own exit status (on Unix, the process *is* the command) |
 
 ## `.env` syntax
 
@@ -115,6 +124,7 @@ Values that are unquoted, in double quotes or in backticks are interpolated:
 | `${VAR:+alt}`   | `alt` if `VAR` is set and non-empty, else empty |
 | `${VAR+alt}`    | `alt` if `VAR` is set, else empty               |
 | `\$`            | a literal `$`                                   |
+| `\\$VAR`        | a literal `\` followed by the value of `VAR`    |
 
 ```sh
 HOST=localhost
@@ -123,23 +133,19 @@ APP_NAME=demo            # forward references work
 LOG_LEVEL=${LOG_LEVEL:-info}
 ```
 
-References resolve against the final environment the command will see, using
-the precedence rules above, so they can point to variables in any loaded
-file, to inherited variables, or to `-v` variables. Values coming from the inherited environment or `-v` are
-used as they are and never interpolated. Reference cycles resolve to an
-empty string. Use `--no-expand` to turn interpolation off.
+Backslashes are only special right before a `$`: each pair becomes one
+literal backslash, and an odd one left over escapes the `$`. Elsewhere they
+are kept as written, so paths like `C:\Users` or `\\server\share` need no
+escaping. Other shell expansions (`${VAR:=x}`, `${VAR:?msg}`, `${#VAR}`,
+`$(command)`, ...) are not supported and are left in the value verbatim.
 
-### Differences from the npm package
-
-- Single-quoted values are never interpolated, as in a shell.
-- `${VAR-def}` (without the colon) only falls back when `VAR` is unset, as in
-  POSIX shells. `dotenv-expand` treats it the same as `${VAR:-def}`.
-- Only values read from `.env` files are interpolated, never variables
-  inherited from the environment.
-- `-v` accepts an empty value (`-v NAME=`).
-- `--debug` prints one file per line, then the `-v` variables as `NAME=value`.
-- `--quiet=false` reports to stderr instead of stdout.
-- Unknown options are an error instead of being ignored.
+References resolve against the final environment the command will see,
+using the precedence rules above, so they can point to variables in any
+loaded file, to inherited variables, or to `-v` variables. Values coming from
+the inherited environment or `-v` are used as they are and never
+interpolated. A variable that refers to itself, directly or through a cycle,
+sees its inherited value (empty if there is none), so `PATH=./bin:$PATH`
+works with `-o`. Use `--no-expand` to turn interpolation off.
 
 ## Building
 

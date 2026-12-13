@@ -1,0 +1,254 @@
+//! Running the command: environment, arguments, I/O, exit status, signals.
+
+mod common;
+use common::Dir;
+
+#[test]
+fn missing_command_exits_127() {
+    let d = Dir::new(&[]);
+    let out = d.dotenv(&["--", "dotenv-test-no-such-command"]).run();
+    out.assert_code(127);
+    assert!(
+        out.stderr
+            .starts_with("dotenv: dotenv-test-no-such-command: "),
+        "{out:?}"
+    );
+    d.dotenv(&["--", "./no/such/path"]).run().assert_code(127);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::common::{path_str, Dir};
+    use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    fn sh(d: &Dir, args: &[&str], script: &str) -> super::common::Out {
+        let mut a = args.to_vec();
+        a.extend(["--", "sh", "-c", script]);
+        d.dotenv(&a).run()
+    }
+
+    #[test]
+    fn command_sees_file_and_cli_variables() {
+        let d = Dir::new(&[(".env", "FOO=\"hello world\"\nBAR=$FOO!\nEMPTY=\n")]);
+        let out = sh(
+            &d,
+            &["-v", "CLI=yes"],
+            "printf '%s|%s|%s|%s' \"$FOO\" \"$BAR\" \"$CLI\" \"${EMPTY+set}\"",
+        );
+        out.assert_code(0);
+        assert_eq!(out.stdout, "hello world|hello world!|yes|set");
+    }
+
+    #[test]
+    fn command_inherits_the_rest_of_the_environment() {
+        let d = Dir::new(&[(".env", "FOO=file\n")]);
+        let out = d
+            .dotenv(&["--", "sh", "-c", "printf '%s|%s' \"$INHERITED\" \"$FOO\""])
+            .env("INHERITED", "kept")
+            .env("FOO", "env")
+            .run();
+        assert_eq!(out.stdout, "kept|env");
+    }
+
+    #[test]
+    fn multiline_values_reach_the_command_intact() {
+        let d = Dir::new(&[(".env", "KEY=\"line1\nline2\"\n")]);
+        assert_eq!(sh(&d, &[], "printf '%s' \"$KEY\"").stdout, "line1\nline2");
+    }
+
+    #[test]
+    fn arguments_are_passed_verbatim() {
+        let d = Dir::new(&[]);
+        let args = [
+            "with space",
+            "",
+            "'quoted'",
+            "\"dq\"",
+            "--",
+            "-e",
+            "$HOME",
+            "*",
+            "ünï",
+        ];
+        let mut a = vec![
+            "--",
+            "sh",
+            "-c",
+            "for a in \"$@\"; do printf '[%s]' \"$a\"; done",
+            "sh",
+        ];
+        a.extend(args);
+        let out = d.dotenv(&a).run();
+        assert_eq!(
+            out.stdout,
+            "[with space][]['quoted'][\"dq\"][--][-e][$HOME][*][ünï]"
+        );
+    }
+
+    #[test]
+    fn non_utf8_arguments_are_passed_verbatim() {
+        let d = Dir::new(&[]);
+        let raw = OsStr::from_bytes(b"\xff\xfe");
+        let args: Vec<&OsStr> = ["--", "sh", "-c", "printf '%s' \"$1\"", "sh"]
+            .iter()
+            .map(OsStr::new)
+            .chain([raw])
+            .collect();
+        let out = d.dotenv(&args).cmd.output().unwrap();
+        assert_eq!(out.stdout, b"\xff\xfe");
+    }
+
+    #[test]
+    fn options_after_the_command_belong_to_the_command() {
+        let d = Dir::new(&[(".env", "FOO=1\n")]);
+        let out = d
+            .dotenv(&["sh", "-c", "printf '%s %s' \"$FOO\" \"$1\"", "sh", "-p"])
+            .run();
+        assert_eq!(out.stdout, "1 -p");
+    }
+
+    #[test]
+    fn exit_status_is_the_commands() {
+        let d = Dir::new(&[]);
+        for code in [0, 1, 7, 126, 127, 255] {
+            sh(&d, &[], &format!("exit {code}")).assert_code(code);
+        }
+    }
+
+    #[test]
+    fn stdin_stdout_and_stderr_are_the_commands() {
+        let d = Dir::new(&[]);
+        let out = d
+            .dotenv(&["--", "sh", "-c", "cat; echo err >&2"])
+            .stdin("from stdin\n")
+            .run();
+        assert_eq!(out.stdout, "from stdin\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[test]
+    fn the_command_replaces_the_dotenv_process() {
+        let d = Dir::new(&[]);
+        let mut run = d.dotenv(&["--", "sh", "-c", "echo $$"]);
+        let child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            pid.to_string()
+        );
+    }
+
+    #[test]
+    fn death_by_signal_is_reported_as_such() {
+        let d = Dir::new(&[]);
+        let out = sh(&d, &[], "kill -TERM $$");
+        assert_eq!(out.status.signal(), Some(15), "{out:?}");
+    }
+
+    #[test]
+    fn signals_sent_to_dotenv_reach_the_command() {
+        let d = Dir::new(&[]);
+        let script = "trap 'echo got-term; exit 42' TERM; echo ready; while :; do sleep 0.05; done";
+        let mut run = d.dotenv(&["--", "sh", "-c", script]);
+        let mut child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line, "got-term\n");
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+    }
+
+    fn script(d: &Dir, name: &str, body: &str, mode: u32) -> std::path::PathBuf {
+        let p = d.write(name, format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    #[test]
+    fn command_is_looked_up_in_the_path_from_env_files() {
+        let d = Dir::new(&[]);
+        script(&d, "bin/dotenv-test-hello", "echo hello from bin", 0o755);
+        let bin = d.path.join("bin");
+        d.write(".env", format!("PATH={}:$PATH\n", path_str(&bin)));
+        let out = d.dotenv(&["-o", "--", "dotenv-test-hello"]).run();
+        out.assert_code(0);
+        assert_eq!(out.stdout, "hello from bin\n");
+        // The rest of the inherited PATH is still there.
+        let out = d.dotenv(&["-o", "--", "sh", "-c", "echo ok"]).run();
+        assert_eq!(out.stdout, "ok\n");
+    }
+
+    #[test]
+    fn relative_and_absolute_command_paths() {
+        let d = Dir::new(&[(".env", "WHO=script\n")]);
+        let p = script(&d, "run.sh", "echo \"$WHO $1\"", 0o755);
+        assert_eq!(d.dotenv(&["./run.sh", "rel"]).run().stdout, "script rel\n");
+        assert_eq!(
+            d.dotenv(&[path_str(&p), "abs"]).run().stdout,
+            "script abs\n"
+        );
+    }
+
+    #[test]
+    fn command_that_cannot_be_executed_exits_126() {
+        let d = Dir::new(&[]);
+        script(&d, "not-executable.sh", "echo nope", 0o644);
+        let out = d.dotenv(&["--", "./not-executable.sh"]).run();
+        out.assert_code(126);
+        assert!(
+            out.stderr.starts_with("dotenv: ./not-executable.sh: "),
+            "{out:?}"
+        );
+        std::fs::create_dir(d.path.join("a-dir")).unwrap();
+        d.dotenv(&["--", "./a-dir"]).run().assert_code(126);
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::common::Dir;
+
+    #[test]
+    fn command_sees_variables() {
+        let d = Dir::new(&[(".env", "FOO=from-file\n")]);
+        let out = d
+            .dotenv(&["-v", "BAR=from-cli", "--", "cmd", "/C", "echo %FOO% %BAR%"])
+            .run();
+        out.assert_code(0);
+        assert_eq!(out.stdout.trim_end(), "from-file from-cli");
+    }
+
+    #[test]
+    fn exit_status_is_the_commands() {
+        let d = Dir::new(&[]);
+        for code in [0, 1, 7, 255] {
+            d.dotenv(&["--", "cmd", "/C", &format!("exit {code}")])
+                .run()
+                .assert_code(code);
+        }
+    }
+
+    #[test]
+    fn stdin_is_the_commands() {
+        let d = Dir::new(&[]);
+        let out = d
+            .dotenv(&["--", "findstr", "x"])
+            .stdin("x marks\nnothing\n")
+            .run();
+        assert_eq!(out.stdout.trim_end(), "x marks");
+    }
+}
