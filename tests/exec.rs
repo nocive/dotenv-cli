@@ -18,7 +18,7 @@ fn missing_command_exits_127() {
 
 #[cfg(unix)]
 mod unix {
-    use super::common::{json_document, path_str, Dir, JSON_PAYLOAD};
+    use super::common::{json_document, path_str, spawn, Dir, JSON_PAYLOAD};
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader};
     use std::os::unix::ffi::OsStrExt;
@@ -120,7 +120,10 @@ mod unix {
             .map(OsStr::new)
             .chain([raw])
             .collect();
-        let out = d.dotenv(&args).cmd.output().unwrap();
+        let mut run = d.dotenv(&args);
+        let out = spawn(run.cmd.stdout(Stdio::piped()))
+            .wait_with_output()
+            .unwrap();
         assert_eq!(out.stdout, b"\xff\xfe");
     }
 
@@ -156,7 +159,7 @@ mod unix {
     fn the_command_replaces_the_dotenv_process() {
         let d = Dir::new(&[]);
         let mut run = d.dotenv(&["--", "sh", "-c", "echo $$"]);
-        let child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let child = spawn(run.cmd.stdout(Stdio::piped()));
         let pid = child.id();
         let out = child.wait_with_output().unwrap();
         assert_eq!(
@@ -177,15 +180,14 @@ mod unix {
         let d = Dir::new(&[]);
         let script = "trap 'echo got-term; exit 42' TERM; echo ready; while :; do sleep 0.05; done";
         let mut run = d.dotenv(&["--", "sh", "-c", script]);
-        let mut child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = spawn(run.cmd.stdout(Stdio::piped()));
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         stdout.read_line(&mut line).unwrap();
         assert_eq!(line, "ready\n");
         // The shell's built-in kill: minimal images may not ship /bin/kill.
-        let killed = Command::new("sh")
-            .args(["-c", &format!("kill -TERM {}", child.id())])
-            .status()
+        let killed = spawn(Command::new("sh").args(["-c", &format!("kill -TERM {}", child.id())]))
+            .wait()
             .unwrap();
         assert!(killed.success());
         line.clear();
@@ -240,7 +242,7 @@ mod unix {
         // ignored SIGPIPE would make it fail with EPIPE instead, or loop).
         let d = Dir::new(&[]);
         let mut run = d.dotenv(&["--", "yes"]);
-        let mut child = run.cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = spawn(run.cmd.stdout(Stdio::piped()));
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
