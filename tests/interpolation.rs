@@ -77,7 +77,7 @@ fn text_that_is_not_a_reference_is_kept() {
     assert_eq!(eval("A=$1 $@ $-\n", "A"), "$1 $@ $-");
     assert_eq!(eval("A=${unclosed\n", "A"), "${unclosed");
     assert_eq!(eval("A=${}\n", "A"), "${}");
-    assert_eq!(eval("A=${X?error}\n", "A"), "${X?error}");
+    assert_eq!(eval("A=${X!error}\n", "A"), "${X!error}");
     assert_eq!(eval("A=c:\\path\\to\n", "A"), "c:\\path\\to");
 }
 
@@ -176,9 +176,12 @@ fn self_reference_uses_the_inherited_value() {
 
 #[test]
 fn reference_cycles_terminate() {
+    // The cycle is broken at the first variable in file order: when C refers
+    // back to A, A is still being resolved and is seen as unset.
     let d = Dir::new(&[(".env", "A=a$B\nB=b$C\nC=c$A\n")]);
     assert_eq!(d.print(&[], "A"), "abc");
-    assert_eq!(d.print(&[], "B"), "bca");
+    assert_eq!(d.print(&[], "B"), "bc");
+    assert_eq!(d.print(&[], "C"), "c");
     let d = Dir::new(&[(".env", "A=$B\nB=$A\n")]);
     assert_eq!(
         d.print_env(&["-o"], "A", &[("A", "inherited")]),
@@ -295,7 +298,6 @@ fn unsupported_forms_are_kept_verbatim() {
         "A=alpha\n\
          ASSIGN=${A:=x}\n\
          ASSIGN_UNSET=${UNSET_VAR:=x}\n\
-         ERROR=${UNSET_VAR:?must be set}\n\
          LENGTH=\"${#A}\"\n\
          SUBSTR=${A:1:2}\n\
          REPLACE=${A/a/b}\n\
@@ -307,7 +309,6 @@ fn unsupported_forms_are_kept_verbatim() {
     assert_eq!(p("ASSIGN_UNSET"), "${UNSET_VAR:=x}");
     // `:=` does not define the variable either.
     assert_eq!(p("UNSET_VAR"), "");
-    assert_eq!(p("ERROR"), "${UNSET_VAR:?must be set}");
     assert_eq!(p("LENGTH"), "${#A}");
     assert_eq!(p("SUBSTR"), "${A:1:2}");
     assert_eq!(p("REPLACE"), "${A/a/b}");
@@ -329,4 +330,132 @@ fn references_to_cascaded_values() {
 fn reference_to_an_unset_variable_with_dollar_in_its_default() {
     assert_eq!(eval("A=${UNSET_VAR:-\\$literal}\n", "A"), "$literal");
     assert_eq!(eval("A=${UNSET_VAR:-cost: 5$}\n", "A"), "cost: 5$");
+}
+
+#[test]
+fn required_variables_that_are_set() {
+    let d = Dir::new(&[(
+        ".env",
+        "SET=value\n\
+         EMPTY=\n\
+         R1=${SET:?msg}\n\
+         R2=${SET?msg}\n\
+         R3=[${EMPTY?msg}]\n\
+         FROM_LATER=${LATER:?msg}\n\
+         LATER=later\n\
+         UNUSED_DEFAULT=${SET:-${MISSING_VAR:?never evaluated}}\n\
+         UNUSED_ALT=[${MISSING_VAR:+${OTHER_MISSING:?never evaluated}}]\n\
+         SINGLE='${MISSING_VAR:?literal}'\n\
+         ESCAPED=\\${MISSING_VAR:?literal}\n",
+    )]);
+    let p = |n| d.print(&[], n);
+    assert_eq!(p("R1"), "value");
+    assert_eq!(p("R2"), "value");
+    assert_eq!(p("R3"), "[]");
+    assert_eq!(p("FROM_LATER"), "later");
+    assert_eq!(p("UNUSED_DEFAULT"), "value");
+    assert_eq!(p("UNUSED_ALT"), "[]");
+    assert_eq!(p("SINGLE"), "${MISSING_VAR:?literal}");
+    assert_eq!(p("ESCAPED"), "${MISSING_VAR:?literal}");
+}
+
+#[test]
+fn required_variables_can_come_from_anywhere() {
+    let d = Dir::new(&[(".env", "URL=${HOST:?host is required}\n")]);
+    assert_eq!(d.print_env(&[], "URL", &[("HOST", "env")]), "env");
+    assert_eq!(d.print(&["-v", "HOST=cli"], "URL"), "cli");
+    let d = Dir::new(&[
+        ("a.env", "URL=${HOST:?host is required}\n"),
+        ("b.env", "HOST=file\n"),
+    ]);
+    assert_eq!(d.print(&["-e", "a.env", "-e", "b.env"], "URL"), "file");
+}
+
+#[test]
+fn missing_required_variable_is_an_error() {
+    let d = Dir::new(&[(
+        ".env",
+        "A=1\nURL=postgres://${DB_HOST:?database host is required}/app\n",
+    )]);
+    let out = d.dotenv(&["-p", "A"]).run();
+    out.assert_error("dotenv: DB_HOST: database host is required (required by URL in .env)\n");
+    let out = d.dotenv(&["--", "dotenv-test-no-such-command"]).run();
+    out.assert_error("dotenv: DB_HOST: database host is required (required by URL in .env)\n");
+    assert_eq!(out.stderr.lines().count(), 1, "{out:?}");
+}
+
+#[test]
+fn empty_counts_as_missing_only_with_colon() {
+    let d = Dir::new(&[(".env", "EMPTY=\nCOLON=${EMPTY:?must not be empty}\n")]);
+    d.dotenv(&["-p", "COLON"])
+        .run()
+        .assert_error("dotenv: EMPTY: must not be empty");
+    let d = Dir::new(&[(".env", "EMPTY=\nPLAIN=[${EMPTY?unused}]\n")]);
+    assert_eq!(d.print(&[], "PLAIN"), "[]");
+    // The same applies to inherited variables.
+    let d = Dir::new(&[(".env", "A=${REQ:?must not be empty}\n")]);
+    d.dotenv(&["-p", "A"])
+        .env("REQ", "")
+        .run()
+        .assert_error("dotenv: REQ: must not be empty");
+    let d = Dir::new(&[(".env", "A=[${REQ?unused}]\n")]);
+    assert_eq!(d.print_env(&[], "A", &[("REQ", "")]), "[]");
+}
+
+#[test]
+fn default_messages() {
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR:?}\n")]);
+    d.dotenv(&["-p", "A"])
+        .run()
+        .assert_error("dotenv: MISSING_VAR: not set or empty (required by A in .env)");
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR?}\n")]);
+    d.dotenv(&["-p", "A"])
+        .run()
+        .assert_error("dotenv: MISSING_VAR: not set (required by A in .env)");
+}
+
+#[test]
+fn error_messages_are_interpolated() {
+    let d = Dir::new(&[(".env", "APP=shop\nA=${DB:?$APP needs a database}\n")]);
+    d.dotenv(&["-p", "A"])
+        .run()
+        .assert_error("dotenv: DB: shop needs a database");
+}
+
+#[test]
+fn error_names_the_variable_and_file_containing_the_check() {
+    let d = Dir::new(&[
+        ("a.env", "URL=//${HOST}\n"),
+        ("b.env", "HOST=${HOSTNAME_VAR:?no host}\n"),
+    ]);
+    d.dotenv(&["-e", "a.env", "-e", "b.env", "-p", "URL"])
+        .run()
+        .assert_error("dotenv: HOSTNAME_VAR: no host (required by HOST in b.env)");
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR:-${INNER:?inner check}}\n")]);
+    d.dotenv(&["-p", "A"])
+        .run()
+        .assert_error("dotenv: INNER: inner check (required by A in .env)");
+}
+
+#[test]
+fn checks_only_apply_to_values_that_are_used() {
+    // The file value of A loses to the inherited one, so its check never runs.
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR:?unused}\n")]);
+    assert_eq!(d.print_env(&[], "A", &[("A", "env")]), "env");
+    assert_eq!(d.print(&["-v", "A=cli"], "A"), "cli");
+    // A later file's definition loses to an earlier one.
+    let d = Dir::new(&[("a.env", "A=ok\n"), ("b.env", "A=${MISSING_VAR:?unused}\n")]);
+    assert_eq!(d.print(&["-e", "a.env", "-e", "b.env"], "A"), "ok");
+}
+
+#[test]
+fn checks_are_skipped_without_expansion() {
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR:?msg}\n")]);
+    assert_eq!(d.print(&["--no-expand"], "A"), "${MISSING_VAR:?msg}");
+}
+
+#[test]
+fn debug_does_not_evaluate_checks() {
+    let d = Dir::new(&[(".env", "A=${MISSING_VAR:?msg}\n")]);
+    d.dotenv(&["--debug"]).run().assert_code(0);
 }

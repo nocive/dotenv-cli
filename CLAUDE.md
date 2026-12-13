@@ -64,6 +64,13 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
   quotes are literal; a self-reference/cycle sees the inherited value.
   Backslashes are only special before `$`; unsupported forms are kept
   verbatim. `$(command)` must never execute anything.
+- All used file values are resolved up front (file order), so `-p` shows
+  exactly what the command gets and a failed `${VAR:?msg}` check exits 1
+  before printing or running anything. File values replaced by `-v` or by a
+  higher-precedence source are never evaluated.
+- The supported / unsupported expansion forms and the reasons are documented
+  in the README ("Not supported, and why"). Adding a form means updating
+  that table, `src/expand.rs` docs and `tests/interpolation.rs`.
 - Exit codes: 1 usage/file errors, 126 not executable, 127 not found,
   otherwise the command's own status (on Unix the process *is* the command).
 

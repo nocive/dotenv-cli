@@ -7,11 +7,15 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::{self, Command};
 
+use expand::Unset;
+
 /// A variable read from a `.env` file that will be set for the command.
 struct FileVar {
     key: String,
     value: String,
     expand: bool,
+    /// Index of the file it was read from.
+    file: usize,
 }
 
 /// Resolution state of a [`FileVar`] during interpolation.
@@ -31,37 +35,40 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn get(&mut self, name: &str) -> Option<String> {
+    fn get(&mut self, name: &str) -> Result<Option<String>, Unset> {
         if let Some((_, v)) = self.cli.iter().rev().find(|(k, _)| k == name) {
-            return Some(v.clone());
+            return Ok(Some(v.clone()));
         }
         if let Some(i) = self.vars.iter().position(|v| v.key == name) {
             // While a variable is being resolved, references to it (e.g.
             // `PATH=/x:$PATH`, or a cycle through other variables) see the
             // inherited value instead.
             if !matches!(self.state[i], State::InProgress) {
-                return Some(self.resolve(i));
+                return self.resolve(i).map(Some);
             }
         }
-        env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+        Ok(env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
     }
 
-    fn resolve(&mut self, i: usize) -> String {
+    fn resolve(&mut self, i: usize) -> Result<String, Unset> {
         match &self.state[i] {
-            State::Done(v) => return v.clone(),
-            State::InProgress => return String::new(),
+            State::Done(v) => return Ok(v.clone()),
+            State::InProgress => return Ok(String::new()),
             State::Raw => {}
         }
         let var = &self.vars[i];
         let value = if self.expand && var.expand {
             self.state[i] = State::InProgress;
             let raw = var.value.clone();
-            expand::expand(&raw, &mut |n| self.get(n))
+            expand::expand(&raw, &mut |n| self.get(n)).map_err(|mut e| {
+                e.origin.get_or_insert(i);
+                e
+            })?
         } else {
             var.value.clone()
         };
         self.state[i] = State::Done(value.clone());
-        value
+        Ok(value)
     }
 }
 
@@ -77,7 +84,7 @@ fn fail(msg: &str) -> ! {
 /// everything. Within one file the last definition of a key wins.
 fn load(files: &[OsString], override_: bool, quiet: bool) -> Vec<FileVar> {
     let mut vars: Vec<FileVar> = Vec::new();
-    for path in files {
+    for (file, path) in files.iter().enumerate() {
         let src = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -109,6 +116,7 @@ fn load(files: &[OsString], override_: bool, quiet: bool) -> Vec<FileVar> {
         for e in entries {
             let existing = vars.iter().position(|v| v.key == e.key);
             let var = FileVar {
+                file,
                 key: e.key,
                 value: e.value,
                 expand: e.expand,
@@ -151,7 +159,10 @@ fn main() {
         return;
     }
 
-    let vars = load(&files, args.override_, args.quiet);
+    let mut vars = load(&files, args.override_, args.quiet);
+    // `-v` wins over files: drop the file values it replaces, so they are
+    // never evaluated (and a `${VAR:?msg}` check in them can't fail).
+    vars.retain(|v| !args.vars.iter().any(|(k, _)| *k == v.key));
     let mut resolver = Resolver {
         cli: &args.vars,
         vars: &vars,
@@ -159,8 +170,28 @@ fn main() {
         expand: args.expand,
     };
 
+    // Resolve everything up front so that a failed `${VAR:?msg}` check stops
+    // dotenv before it prints or runs anything, whichever variable it is in.
+    let mut values = Vec::with_capacity(vars.len());
+    for i in 0..vars.len() {
+        match resolver.resolve(i) {
+            Ok(v) => values.push(v),
+            Err(e) => {
+                let var = &vars[e.origin.unwrap_or(i)];
+                fail(&format!(
+                    "{}: {} (required by {} in {})",
+                    e.name,
+                    e.message,
+                    var.key,
+                    files[var.file].to_string_lossy()
+                ))
+            }
+        }
+    }
+
     if let Some(name) = &args.print {
-        let value = resolver.get(name).unwrap_or_default();
+        // Cannot fail: every `.env` variable is already resolved.
+        let value = resolver.get(name).ok().flatten().unwrap_or_default();
         let _ = writeln!(out, "{value}");
         return;
     }
@@ -172,8 +203,8 @@ fn main() {
 
     let mut cmd = Command::new(program);
     cmd.args(rest);
-    for (i, var) in vars.iter().enumerate() {
-        cmd.env(&var.key, resolver.resolve(i));
+    for (var, value) in vars.iter().zip(values) {
+        cmd.env(&var.key, value);
     }
     for (k, v) in &args.vars {
         cmd.env(k, v);

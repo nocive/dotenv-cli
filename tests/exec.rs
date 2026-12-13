@@ -56,6 +56,27 @@ mod unix {
     }
 
     #[test]
+    fn command_sees_the_same_values_as_print() {
+        let d = Dir::new(&[(".env", "A=a$B\nB=b$C\nC=c$A\n")]);
+        let out = sh(&d, &[], "printf '%s|%s|%s' \"$A\" \"$B\" \"$C\"");
+        let printed: Vec<String> = ["A", "B", "C"].iter().map(|n| d.print(&[], n)).collect();
+        assert_eq!(out.stdout, printed.join("|"));
+    }
+
+    #[test]
+    fn failed_check_does_not_run_the_command() {
+        let d = Dir::new(&[(".env", "A=${MISSING_VAR:?required}\n")]);
+        let marker = d.path.join("ran");
+        let out = sh(
+            &d,
+            &[],
+            &format!("touch '{}'", super::common::path_str(&marker)),
+        );
+        out.assert_error("MISSING_VAR: required");
+        assert!(!marker.exists());
+    }
+
+    #[test]
     fn multiline_values_reach_the_command_intact() {
         let d = Dir::new(&[(".env", "KEY=\"line1\nline2\"\n")]);
         assert_eq!(sh(&d, &[], "printf '%s' \"$KEY\"").stdout, "line1\nline2");

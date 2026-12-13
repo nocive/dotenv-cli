@@ -9,16 +9,35 @@
 //! | `${VAR-def}`    | `def` if `VAR` is unset                          |
 //! | `${VAR:+alt}`   | `alt` if `VAR` is set and non-empty, else empty  |
 //! | `${VAR+alt}`    | `alt` if `VAR` is set, else empty                |
+//! | `${VAR:?msg}`   | value of `VAR`; fails with `msg` if unset or empty |
+//! | `${VAR?msg}`    | value of `VAR`; fails with `msg` if unset        |
 //! | `\$`            | a literal `$`                                    |
 //! | `\\$VAR`        | a literal `\` followed by the value of `VAR`     |
 //!
-//! `def` / `alt` are themselves expanded, so `${A:-${B:-x}}` works.
+//! `def` / `alt` / `msg` are themselves expanded, so `${A:-${B:-x}}` works.
+//! They are only evaluated when used, so `${SET:-${OTHER:?msg}}` never fails.
 //! Backslashes are only special in front of `$`; elsewhere they are kept.
 //! Anything that does not parse as one of the above is kept verbatim,
-//! including unsupported forms like `${VAR:=x}`, `${#VAR}` and `$(cmd)`.
+//! including the deliberately unsupported forms like `${VAR:=x}`, `${#VAR}`
+//! and `$(cmd)` (see the README for the reasons). `$(cmd)` must never run
+//! anything.
+
+/// A failed `${VAR?msg}` / `${VAR:?msg}` check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unset {
+    /// The variable that was required.
+    pub name: String,
+    pub message: String,
+    /// Index of the `.env` variable whose value contains the check; filled
+    /// in by the caller.
+    pub origin: Option<usize>,
+}
+
+/// Resolves a variable name to its value (`None` if unset).
+pub type Lookup<'a> = dyn FnMut(&str) -> Result<Option<String>, Unset> + 'a;
 
 /// Expands `value`, resolving variable names through `lookup`.
-pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> String {
+pub fn expand(value: &str, lookup: &mut Lookup<'_>) -> Result<String, Unset> {
     let b = value.as_bytes();
     let len = b.len();
     let mut out = String::with_capacity(len);
@@ -61,7 +80,7 @@ pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> St
         // b[i] == '$'
         if i + 1 < len && b[i + 1] == b'{' {
             if let Some(close) = matching_brace(b, i + 2) {
-                if let Some(s) = braced(&value[i + 2..close], lookup) {
+                if let Some(s) = braced(&value[i + 2..close], lookup)? {
                     out.push_str(&s);
                     i = close + 1;
                     continue;
@@ -75,7 +94,7 @@ pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> St
             while end < len && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
                 end += 1;
             }
-            if let Some(v) = lookup(&value[start..end]) {
+            if let Some(v) = lookup(&value[start..end])? {
                 out.push_str(&v);
             }
             i = end;
@@ -84,7 +103,7 @@ pub fn expand(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> St
             i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Index of the `}` closing a `${` whose content starts at `from`.
@@ -101,59 +120,84 @@ fn matching_brace(b: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Evaluates the inside of `${...}`; `None` if it is not valid syntax.
-fn braced(inner: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+/// Evaluates the inside of `${...}`; `Ok(None)` if it is not valid syntax.
+fn braced(inner: &str, lookup: &mut Lookup<'_>) -> Result<Option<String>, Unset> {
     let name_len = inner
         .bytes()
         .position(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.'))
         .unwrap_or(inner.len());
     if name_len == 0 {
-        return None;
+        return Ok(None);
     }
     let (name, rest) = inner.split_at(name_len);
     let (colon, rest) = match rest.strip_prefix(':') {
         Some(r) => (true, r),
         None => (false, rest),
     };
-    let val = lookup(name);
+    let val = lookup(name)?;
     let set = if colon {
         val.as_deref().is_some_and(|v| !v.is_empty())
     } else {
         val.is_some()
     };
 
-    if rest.is_empty() && !colon {
-        return Some(val.unwrap_or_default());
-    }
-    if let Some(def) = rest.strip_prefix('-') {
-        return Some(if set {
+    let result = if rest.is_empty() && !colon {
+        val.unwrap_or_default()
+    } else if let Some(def) = rest.strip_prefix('-') {
+        if set {
             val.unwrap_or_default()
         } else {
-            expand(def, lookup)
-        });
-    }
-    if let Some(alt) = rest.strip_prefix('+') {
-        return Some(if set {
-            expand(alt, lookup)
+            expand(def, lookup)?
+        }
+    } else if let Some(alt) = rest.strip_prefix('+') {
+        if set {
+            expand(alt, lookup)?
         } else {
             String::new()
-        });
-    }
-    None
+        }
+    } else if let Some(msg) = rest.strip_prefix('?') {
+        if set {
+            val.unwrap_or_default()
+        } else {
+            let mut message = expand(msg, lookup)?;
+            if message.is_empty() {
+                message = if colon { "not set or empty" } else { "not set" }.to_owned();
+            }
+            return Err(Unset {
+                name: name.to_owned(),
+                message,
+                origin: None,
+            });
+        }
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ex(s: &str) -> String {
-        let mut look = |n: &str| match n {
-            "A" => Some("alpha".to_owned()),
-            "EMPTY" => Some(String::new()),
-            "a.b" => Some("dotted".to_owned()),
-            _ => None,
+    fn try_ex(s: &str) -> Result<String, Unset> {
+        let mut look = |n: &str| {
+            Ok(match n {
+                "A" => Some("alpha".to_owned()),
+                "EMPTY" => Some(String::new()),
+                "a.b" => Some("dotted".to_owned()),
+                _ => None,
+            })
         };
         expand(s, &mut look)
+    }
+
+    fn ex(s: &str) -> String {
+        try_ex(s).unwrap()
+    }
+
+    fn err(s: &str) -> (String, String) {
+        let e = try_ex(s).unwrap_err();
+        (e.name, e.message)
     }
 
     #[test]
@@ -208,11 +252,42 @@ mod tests {
     }
 
     #[test]
+    fn required() {
+        assert_eq!(ex("${A:?msg}"), "alpha");
+        assert_eq!(ex("${A?msg}"), "alpha");
+        assert_eq!(ex("${EMPTY?msg}"), "");
+        assert_eq!(err("${EMPTY:?msg}"), ("EMPTY".into(), "msg".into()));
+        assert_eq!(
+            err("x${MISSING?must be set}y"),
+            ("MISSING".into(), "must be set".into())
+        );
+        assert_eq!(
+            err("${MISSING:?}"),
+            ("MISSING".into(), "not set or empty".into())
+        );
+        assert_eq!(err("${MISSING?}"), ("MISSING".into(), "not set".into()));
+        assert_eq!(
+            err("${MISSING?need $A}"),
+            ("MISSING".into(), "need alpha".into())
+        );
+        assert_eq!(
+            err("${MISSING:-${NOPE:?inner}}"),
+            ("NOPE".into(), "inner".into())
+        );
+        assert_eq!(
+            err("$A ${MISSING:?first} ${NOPE:?second}"),
+            ("MISSING".into(), "first".into())
+        );
+        // Not evaluated when not needed.
+        assert_eq!(ex("${A:-${MISSING:?unused}}"), "alpha");
+        assert_eq!(ex("${MISSING:+${NOPE:?unused}}"), "");
+    }
+
+    #[test]
     fn unsupported_forms_are_kept() {
         for s in [
             "${A:=x}",
             "${A=x}",
-            "${A:?err}",
             "${#A}",
             "${A:1:2}",
             "${A/a/b}",
@@ -233,7 +308,6 @@ mod tests {
         assert_eq!(ex("cost: 5$"), "cost: 5$");
         assert_eq!(ex("${"), "${");
         assert_eq!(ex("${}"), "${}");
-        assert_eq!(ex("${A?err}"), "${A?err}");
         assert_eq!(ex("ünï$A✓"), "ünïalpha✓");
     }
 }

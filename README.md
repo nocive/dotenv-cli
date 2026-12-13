@@ -92,7 +92,7 @@ environment `make`).
 | Status | Meaning                                                              |
 |--------|----------------------------------------------------------------------|
 | 0      | `--help`, `--version`, `--debug` or `-p` succeeded                   |
-| 1      | invalid arguments, no command given, or a `.env` file couldn't be read (unreadable, a directory, or not UTF-8) |
+| 1      | invalid arguments, no command given, a `.env` file couldn't be read (unreadable, a directory, or not UTF-8), or a required variable (`${VAR:?msg}`) is missing |
 | 126    | the command was found but couldn't be run (e.g. not executable)      |
 | 127    | the command wasn't found                                             |
 | other  | the command's own exit status (on Unix, the process *is* the command) |
@@ -114,38 +114,93 @@ second line"
 
 ### Interpolation
 
-Values that are unquoted, in double quotes or in backticks are interpolated:
+Values that are unquoted, in double quotes or in backticks are interpolated.
+Single-quoted values are always taken literally.
 
-| Syntax          | Result                                          |
-|-----------------|-------------------------------------------------|
-| `$VAR`, `${VAR}`| value of `VAR`, empty if unset                  |
-| `${VAR:-def}`   | `def` if `VAR` is unset or empty                |
-| `${VAR-def}`    | `def` if `VAR` is unset                         |
-| `${VAR:+alt}`   | `alt` if `VAR` is set and non-empty, else empty |
-| `${VAR+alt}`    | `alt` if `VAR` is set, else empty               |
-| `\$`            | a literal `$`                                   |
-| `\\$VAR`        | a literal `\` followed by the value of `VAR`    |
+#### Supported
+
+| Syntax           | Result                                                           |
+|------------------|------------------------------------------------------------------|
+| `$VAR`, `${VAR}` | value of `VAR`, empty if unset                                   |
+| `${VAR:-def}`    | `def` if `VAR` is unset or empty, otherwise the value            |
+| `${VAR-def}`     | `def` if `VAR` is unset, otherwise the value (even if empty)     |
+| `${VAR:+alt}`    | `alt` if `VAR` is set and non-empty, otherwise empty             |
+| `${VAR+alt}`     | `alt` if `VAR` is set (even if empty), otherwise empty           |
+| `${VAR:?msg}`    | the value; **fails** with `msg` if `VAR` is unset or empty       |
+| `${VAR?msg}`     | the value; **fails** with `msg` if `VAR` is unset                |
+| `\$`             | a literal `$`                                                    |
+| `\\$VAR`         | a literal `\` followed by the value of `VAR`                     |
+
+`def`, `alt` and `msg` are interpolated too, and only evaluated when they're
+needed: `${A:-${B:-fallback}}` works, and `${SET:-${OTHER:?msg}}` never fails
+while `SET` has a value. Bare `$VAR` names are made of letters, digits and
+`_`. The braced form also allows `.` (`${my.var}`).
 
 ```sh
 HOST=localhost
 URL=http://${HOST}:${PORT:-8080}/${APP_NAME}
-APP_NAME=demo            # forward references work
-LOG_LEVEL=${LOG_LEVEL:-info}
+APP_NAME=demo                       # forward references work
+LOG_LEVEL=${LOG_LEVEL-info}         # self-reference: the inherited value, or "info"
+DATABASE_URL=${DATABASE_URL:?set DATABASE_URL to the database connection string}
 ```
 
-Backslashes are only special right before a `$`: each pair becomes one
-literal backslash, and an odd one left over escapes the `$`. Elsewhere they
-are kept as written, so paths like `C:\Users` or `\\server\share` need no
-escaping. Other shell expansions (`${VAR:=x}`, `${VAR:?msg}`, `${#VAR}`,
-`$(command)`, ...) are not supported and are left in the value verbatim.
+#### Required variables
 
-References resolve against the final environment the command will see,
-using the precedence rules above, so they can point to variables in any
-loaded file, to inherited variables, or to `-v` variables. Values coming from
-the inherited environment or `-v` are used as they are and never
-interpolated. A variable that refers to itself, directly or through a cycle,
-sees its inherited value (empty if there is none), so `PATH=./bin:$PATH`
-works with `-o`. Use `--no-expand` to turn interpolation off.
+`${VAR:?message}` and `${VAR?message}` make a variable mandatory. If the
+check fails, `dotenv` prints the message and exits with status 1 before it
+prints (`-p`) or runs anything:
+
+```
+$ dotenv -- ./server
+dotenv: DB_HOST: database host is required (required by URL in .env)
+```
+
+An empty message is replaced with `not set or empty` or `not set`. Checks
+only run for values that are actually used. A file value that loses to an
+inherited variable, to `-v` or to another file is never evaluated, so its
+checks don't run. `--no-expand` disables checks along with the rest of
+interpolation.
+
+#### Escaping and backslashes
+
+Backslashes are only special right before a `$`. Each pair becomes one
+literal backslash, and an odd one left over escapes the `$`: `\$X` is `$X`,
+`\\$X` is `\` followed by the value of `X`, and `\\\$X` is `\$X`. Backslashes
+anywhere else are kept as written, so paths like `C:\Users` or
+`\\server\share` need no escaping. To keep a whole value literal, use single
+quotes.
+
+#### How references are resolved
+
+References resolve against the final environment the command will see, using
+the precedence rules above. They can point to variables defined later in the
+same file, to other loaded files, to inherited variables, or to `-v`
+variables. Values coming from the inherited environment or from `-v` are
+used as they are and never interpolated, and a substituted value is not
+interpolated a second time.
+
+A variable that refers to itself sees its inherited value (empty if there is
+none), so `PATH=./bin:$PATH` works with `-o`. A reference cycle
+(`A=$B`, `B=$A`) is broken the same way, at the variable that comes first in
+file order. Use `--no-expand` to turn interpolation off entirely.
+
+#### Not supported, and why
+
+The forms below are deliberately not implemented. Text using them is kept in
+the value exactly as written rather than being an error, so that values
+which merely contain `$` (passwords, templates) keep working. The one
+exception is `#` in an unquoted value, which starts a comment: quote values
+that contain one.
+
+| Syntax | Why not | Use instead |
+|--------|---------|-------------|
+| `$(command)`, `` `command` `` | Loading configuration must never run programs. A `.env` file would otherwise execute arbitrary code whenever it is loaded, including from untrusted checkouts. Backticks are a quoting style here. | Compute the value before calling `dotenv`, and pass it in the environment or with `-v`. |
+| `${VAR:=def}`, `${VAR=def}` | In a shell these also *assign* `VAR` as a side effect. In `.env` files, values resolve regardless of line order and file precedence, and a hidden assignment from inside another value would make the result depend on evaluation order. | Put `VAR=${VAR:-def}` on its own line. |
+| `${#VAR}` | A string length is rarely meaningful in configuration, and `#` starts a comment in unquoted values. | Compute it in the program that reads the variable. |
+| `${VAR:offset:len}`, `${VAR#pat}`, `${VAR%pat}`, `${VAR/pat/rep}`, `${VAR^^}`, `${VAR,,}` | String manipulation is a programming feature, not configuration. Each form adds parsing rules and binary size for very little use. | Store the final value, or transform it in the program. |
+| `$((expr))` | Arithmetic: same reasoning as string manipulation. | Store the computed value. |
+| `$1`, `$@`, `$?`, `$$`, ... | Positional and special parameters have no meaning in a `.env` file. | — |
+| `~` expansion, globbing, word splitting | Values are plain strings. `dotenv` is not a shell, and doing any of these would change values in surprising ways. | Write the full path. |
 
 ## Building
 
