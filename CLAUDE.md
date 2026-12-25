@@ -42,7 +42,8 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
 
 ## Layout
 
-- `src/main.rs`: loads files (precedence rules in `load`), resolves
+- `src/main.rs`: filters the inherited environment (`inherited`, for
+  `-i`/`-k`), loads files (precedence rules in `load`), resolves
   interpolation lazily (`Resolver`), then runs the command (`run`: `exec` on
   Unix, spawn and forward the exit code on Windows).
 - `src/args.rs`: hand-written option parser and `USAGE` text. Options are
@@ -61,6 +62,16 @@ still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
 - Precedence, highest first: `-v`, inherited environment, first file
   defining the key. With `-o`: `-v`, then the **last** file, then the
   environment. Within a file the last definition wins. `-c` and `-o` conflict.
+- `-i` drops the inherited environment except variables matching a `-k`
+  pattern (a name, or a prefix ending in `*`; case-insensitive on Windows).
+  Nothing is kept implicitly, not even `PATH`; `-k` without `-i` is a usage
+  error. The filtered list (`inherited` in `src/main.rs`) is the only view of
+  the inherited environment: precedence, interpolation, `-p`, the command's
+  environment and its PATH search all use it, so a dropped variable is
+  unset everywhere and can't leak through a `.env` reference. Never read
+  the process environment (`env::var_os`, `env::vars_os`) anywhere else.
+  On Windows the child's environment is only replaced (`env_clear`) with
+  `-i`.
 - Cascade order for `-c env` per base path: `.env.local` variants first:
   `<p>.env.local`, `<p>.local`, `<p>.env`, `<p>`.
 - Missing files are skipped silently; unreadable, directory or non-UTF-8

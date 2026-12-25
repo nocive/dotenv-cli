@@ -380,3 +380,49 @@ fn not_quiet_counts_only_applied_variables() {
         "[dotenv] injecting env (1) from a.env\n[dotenv] injecting env (1) from b.env\n"
     );
 }
+
+#[test]
+fn keep_requires_ignore_env() {
+    let d = Dir::new(&[]);
+    for args in [&["-k", "PATH"][..], &["--keep=PATH", "-o"][..]] {
+        d.dotenv(args)
+            .run()
+            .assert_error("`-k` only applies with `-i`");
+    }
+}
+
+#[test]
+fn invalid_keep_patterns_are_rejected() {
+    let d = Dir::new(&[]);
+    for pattern in ["", "*", "A*B", "*A", "A=B"] {
+        d.dotenv(&["-i", "-k", pattern, "--", MISSING_CMD])
+            .run()
+            .assert_error(&format!("invalid pattern `-k {pattern}`"));
+    }
+}
+
+#[test]
+fn debug_lists_the_names_of_kept_variables() {
+    let d = Dir::new(&[]);
+    let out = d
+        .dotenv(&["--debug", "-i", "-k", "APP_*", "-k", "ONE", "-v", "K=V"])
+        .envs(&[
+            ("APP_A", "secret"),
+            ("APP_B", "secret"),
+            ("ONE", "secret"),
+            ("ONE_MORE", "x"),
+            ("OTHER", "x"),
+        ])
+        .run();
+    out.assert_code(0);
+    let mut lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.drain(..2).collect::<Vec<_>>(), [".env", "K=V"]);
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["APP_A (inherited)", "APP_B (inherited)", "ONE (inherited)"]
+    );
+    // Without -i nothing is filtered, so nothing is listed.
+    let out = d.dotenv(&["--debug"]).env("APP_A", "x").run();
+    assert_eq!(out.stdout, ".env\n");
+}
