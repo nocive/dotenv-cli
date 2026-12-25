@@ -520,21 +520,23 @@ mod windows {
     #[test]
     fn ignore_env_hides_inherited_variables_from_the_command() {
         let d = Dir::new(&[(".env", "FOO=file\n")]);
-        let check = "if defined SECRET (echo secret) else (echo no-secret) \
-            & if defined APP_X (echo app) else (echo no-app) & echo %FOO%";
+        // `cmd /C` prints an undefined `%VAR%` as it is.
         let run = |args: &[&str]| {
             let mut a = args.to_vec();
-            a.extend(["--", "cmd", "/C", check]);
+            a.extend(["--", "cmd", "/C", "echo [%SECRET%] [%APP_X%] [%FOO%]"]);
             let out = d.dotenv(&a).env("SECRET", "s").env("APP_X", "x").run();
             out.assert_code(0);
-            out.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+            out.stdout.trim_end().to_owned()
         };
-        assert_eq!(run(&[]), "secret app file");
-        assert_eq!(run(&["-i", "-k", "SystemRoot"]), "no-secret no-app file");
+        assert_eq!(run(&[]), "[s] [x] [file]");
+        assert_eq!(
+            run(&["-i", "-k", "SystemRoot"]),
+            "[%SECRET%] [%APP_X%] [file]"
+        );
         // Names are case-insensitive on Windows.
         assert_eq!(
             run(&["-i", "-k", "SystemRoot", "-k", "app_*"]),
-            "no-secret app file"
+            "[%SECRET%] [x] [file]"
         );
     }
 }
