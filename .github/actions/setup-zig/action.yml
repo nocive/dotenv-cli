@@ -1,0 +1,18 @@
+name: Set up zig
+description: >
+  Installs the pinned Zig from PyPI (the ziglang package, verified by hash)
+  into a virtualenv, and points cargo-zigbuild at it. cargo-zigbuild runs
+  `python3 -m ziglang`, so no `zig` is needed on PATH. Linux runners only.
+runs:
+  using: composite
+  steps:
+    - name: Install ziglang
+      shell: bash
+      run: |
+        venv="$RUNNER_TEMP/ziglang"
+        python3 -m venv "$venv"
+        "$venv/bin/python3" -m pip install --quiet --disable-pip-version-check \
+          --require-hashes --only-binary :all: \
+          -r "$GITHUB_ACTION_PATH/requirements.txt"
+        echo "CARGO_ZIGBUILD_PYTHON_PATH=$venv/bin/python3" >> "$GITHUB_ENV"
+        "$venv/bin/python3" -m ziglang version
