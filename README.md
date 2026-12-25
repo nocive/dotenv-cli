@@ -103,9 +103,14 @@ Options:
   -o, --override     values from files override existing environment variables
                      (later files then win over earlier ones; not with -c)
   --no-expand        disable ${VAR} interpolation in .env values (--expand: enable)
+  -i, --ignore-env   don't inherit the environment: the command gets only the
+                     variables from files and -v, plus those kept with -k
+  -k, --keep <name>  with -i, keep the inherited variable <name>; NAME* keeps every
+                     variable starting with NAME (repeatable)
   -q, --quiet[=bool] when false, report each file loaded on stderr (default: true;
                      --no-quiet is --quiet=false)
-  --debug            print the files that would be loaded and the -v variables, then exit
+  --debug            print the files that would be loaded, the -v variables and the
+                     inherited variables kept with -i, then exit
   -h, --help         print this help
   -V, --version      print the version
 
@@ -118,12 +123,53 @@ Use `--` before the command so that its flags are never taken as dotenv options.
 From highest to lowest:
 
 1. `-v name=value`
-2. variables already set in the environment (unless `-o`)
+2. variables already set in the environment (unless `-o`; with `-i`, only
+   the ones kept with `-k`)
 3. the first file (in `-e` / cascade order) that defines the variable; with
    `-o`, the **last** file wins instead, and files win over the environment
 
 Within a single file, the last definition of a key wins. Files that don't
 exist are silently skipped.
+
+### Isolating the environment
+
+By default the command inherits the whole environment `dotenv` was started
+with, which may hold secrets it has no business seeing (`AWS_SECRET_ACCESS_KEY`,
+`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, ...). With `-i` (`--ignore-env`) it starts
+from an empty environment instead and gets only the variables from the
+`.env` files and `-v`, plus the inherited variables you keep with `-k`:
+
+```sh
+dotenv -i -- ./server                      # only .env and -v values
+dotenv -i -k PATH -k HOME -- ./server      # plus PATH and HOME
+dotenv -i -k PATH -k 'APP_*' -- ./server   # plus every variable starting with APP_
+```
+
+`-k` takes a variable name, or a prefix followed by `*` (quote it in the
+shell). It is repeatable, and only valid with `-i`. Nothing is kept
+implicitly, not even `PATH`.
+
+A dropped variable is gone everywhere, not only from the command's
+environment:
+
+- **Interpolation**: `.env` values can't read it, so a file can't pass it on
+  under another name (`LEAK=$AWS_SECRET_ACCESS_KEY` is empty). `$VAR` is
+  empty, `${VAR:-default}` uses the default, `${VAR:?msg}` fails.
+- **Precedence**: it no longer hides a value from a file. With `HOST=a`
+  inherited and `HOST=b` in `.env`, `-i` gives `b`.
+- **`-p`** prints what the command would get, so a dropped variable prints
+  as empty.
+- **Finding the command**: the search uses the `PATH` the command gets
+  (kept with `-k PATH`, or set in a file or with `-v`). Without one, the
+  default `/usr/local/bin:/bin:/usr/bin` is searched on Unix. On Windows,
+  the system directories and then `dotenv`'s own `PATH` are searched.
+
+`--debug -i` lists the names of the variables that would be kept (never
+their values).
+
+On Unix names are case-sensitive; on Windows they aren't, so `-k path` keeps
+`Path`. Many Windows programs need `SystemRoot` (and often `TEMP`, `PATHEXT`
+and `ComSpec`) to work at all: keep them explicitly with `-k`.
 
 ### Cascade
 
@@ -270,8 +316,8 @@ quotes.
 
 References resolve against the final environment the command will see, using
 the precedence rules above. They can point to variables defined later in the
-same file, to other loaded files, to inherited variables, or to `-v`
-variables. Values coming from the inherited environment or from `-v` are
+same file, to other loaded files, to inherited variables (with `-i`, only
+those kept with `-k`), or to `-v` variables. Values coming from the inherited environment or from `-v` are
 used as they are and never interpolated, and a substituted value is not
 interpolated a second time.
 

@@ -147,3 +147,49 @@ fn cascade_applies_to_each_explicit_file() {
         "app.dev"
     );
 }
+
+#[test]
+fn ignore_env_drops_inherited_variables() {
+    let d = Dir::new(&[]);
+    let env = [("SECRET", "s"), ("PATH_LIKE", "p")];
+    assert_eq!(d.print_env(&[], "SECRET", &env), "s");
+    for flag in ["-i", "--ignore-env"] {
+        assert_eq!(d.print_env(&[flag], "SECRET", &env), "");
+    }
+    // Kept by name (exactly) or by prefix.
+    assert_eq!(d.print_env(&["-i", "-k", "SECRET"], "SECRET", &env), "s");
+    assert_eq!(d.print_env(&["-i", "-k", "SECRET"], "PATH_LIKE", &env), "");
+    assert_eq!(d.print_env(&["-i", "-k", "SEC"], "SECRET", &env), "");
+    assert_eq!(d.print_env(&["-i", "-k", "SEC*"], "SECRET", &env), "s");
+    assert_eq!(d.print_env(&["-i", "-k", "SECRET*"], "SECRET", &env), "s");
+    assert_eq!(
+        d.print_env(&["-i", "-k", "X", "-k", "PATH_*"], "PATH_LIKE", &env),
+        "p"
+    );
+}
+
+#[test]
+fn dropped_variables_do_not_block_file_values() {
+    let d = Dir::new(&[(".env", "A=file\nB=file\n")]);
+    let env = [("A", "env"), ("B", "env")];
+    assert_eq!(d.print_env(&["-i"], "A", &env), "file");
+    // A kept variable still wins over files, as without -i.
+    assert_eq!(d.print_env(&["-i", "-k", "A"], "A", &env), "env");
+    assert_eq!(d.print_env(&["-i", "-k", "A"], "B", &env), "file");
+    // With -o files win over kept variables too.
+    assert_eq!(d.print_env(&["-i", "-k", "A", "-o"], "A", &env), "file");
+}
+
+#[test]
+fn ignore_env_keeps_cli_variables() {
+    let d = Dir::new(&[(".env", "A=file\n")]);
+    let env = [("A", "env")];
+    assert_eq!(d.print_env(&["-i", "-v", "A=cli"], "A", &env), "cli");
+    assert_eq!(d.print_env(&["-i", "-v", "B=cli"], "B", &env), "cli");
+}
+
+#[test]
+fn ignore_env_with_cascade() {
+    let d = Dir::new(&[(".env", "A=env\n"), (".env.local", "A=local\n")]);
+    assert_eq!(d.print_env(&["-i", "-c"], "A", &[("A", "x")]), "local");
+}

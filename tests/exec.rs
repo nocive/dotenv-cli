@@ -417,6 +417,70 @@ mod unix {
         std::fs::create_dir(d.path.join("a-dir")).unwrap();
         d.dotenv(&["--", "./a-dir"]).run().assert_code(126);
     }
+
+    #[test]
+    fn ignore_env_hides_inherited_variables_from_the_command() {
+        let d = Dir::new(&[(".env", "FOO=file\nREF=[$SECRET]\n")]);
+        let script = "printf '%s|%s|%s|%s|%s' \
+            \"${SECRET-unset}\" \"${APP_X-unset}\" \"$FOO\" \"$CLI\" \"$REF\"";
+        let run = |args: &[&str]| {
+            let mut a = args.to_vec();
+            a.extend(["-v", "CLI=cli", "--", "sh", "-c", script]);
+            let out = d.dotenv(&a).env("SECRET", "s3cr3t").env("APP_X", "x").run();
+            out.assert_code(0);
+            out.stdout
+        };
+        assert_eq!(run(&[]), "s3cr3t|x|file|cli|[s3cr3t]");
+        assert_eq!(run(&["-i"]), "unset|unset|file|cli|[]");
+        assert_eq!(run(&["-i", "-k", "APP_*"]), "unset|x|file|cli|[]");
+    }
+
+    #[test]
+    fn ignore_env_looks_up_commands_in_the_kept_path() {
+        let d = Dir::new(&[]);
+        script(&d, "bin/dotenv-test-kept", "echo kept path", 0o755);
+        let path = format!(
+            "{}:{}",
+            path_str(&d.path.join("bin")),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        // Without PATH the default search path still finds `sh`.
+        let out = d
+            .dotenv(&["-i", "--", "sh", "-c", "exit 3"])
+            .env("PATH", &path)
+            .run();
+        out.assert_code(3);
+        // A dropped PATH is not searched...
+        d.dotenv(&["-i", "--", "dotenv-test-kept"])
+            .env("PATH", &path)
+            .run()
+            .assert_code(127);
+        // ...a kept one is.
+        let out = d
+            .dotenv(&["-i", "-k", "PATH", "--", "dotenv-test-kept"])
+            .env("PATH", &path)
+            .run();
+        out.assert_code(0);
+        assert_eq!(out.stdout, "kept path\n");
+    }
+
+    #[test]
+    fn keep_is_case_sensitive_on_unix() {
+        let d = Dir::new(&[]);
+        let out = d
+            .dotenv(&[
+                "-i",
+                "-k",
+                "app_*",
+                "--",
+                "sh",
+                "-c",
+                "printf '%s' \"${APP_X-unset}\"",
+            ])
+            .env("APP_X", "x")
+            .run();
+        assert_eq!(out.stdout, "unset");
+    }
 }
 
 #[cfg(windows)]
@@ -451,5 +515,26 @@ mod windows {
             .stdin("x marks\nnothing\n")
             .run();
         assert_eq!(out.stdout.trim_end(), "x marks");
+    }
+
+    #[test]
+    fn ignore_env_hides_inherited_variables_from_the_command() {
+        let d = Dir::new(&[(".env", "FOO=file\n")]);
+        let check = "if defined SECRET (echo secret) else (echo no-secret) \
+            & if defined APP_X (echo app) else (echo no-app) & echo %FOO%";
+        let run = |args: &[&str]| {
+            let mut a = args.to_vec();
+            a.extend(["--", "cmd", "/C", check]);
+            let out = d.dotenv(&a).env("SECRET", "s").env("APP_X", "x").run();
+            out.assert_code(0);
+            out.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(run(&[]), "secret app file");
+        assert_eq!(run(&["-i", "-k", "SystemRoot"]), "no-secret no-app file");
+        // Names are case-insensitive on Windows.
+        assert_eq!(
+            run(&["-i", "-k", "SystemRoot", "-k", "app_*"]),
+            "no-secret app file"
+        );
     }
 }

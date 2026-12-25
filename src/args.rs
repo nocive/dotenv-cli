@@ -20,9 +20,14 @@ Options:
   -o, --override     values from files override existing environment variables
                      (later files then win over earlier ones; not with -c)
   --no-expand        disable ${VAR} interpolation in .env values (--expand: enable)
+  -i, --ignore-env   don't inherit the environment: the command gets only the
+                     variables from files and -v, plus those kept with -k
+  -k, --keep <name>  with -i, keep the inherited variable <name>; NAME* keeps every
+                     variable starting with NAME (repeatable)
   -q, --quiet[=bool] when false, report each file loaded on stderr (default: true;
                      --no-quiet is --quiet=false)
-  --debug            print the files that would be loaded and the -v variables, then exit
+  --debug            print the files that would be loaded, the -v variables and the
+                     inherited variables kept with -i, then exit
   -h, --help         print this help
   -V, --version      print the version
 
@@ -42,6 +47,9 @@ pub struct Args {
     pub print: Option<String>,
     pub override_: bool,
     pub expand: bool,
+    pub ignore_env: bool,
+    /// `-k` patterns: a name, or a prefix followed by `*`.
+    pub keep: Vec<String>,
     pub quiet: bool,
     pub debug: bool,
     pub help: bool,
@@ -88,6 +96,17 @@ fn parse_bool(v: &str) -> Result<bool, String> {
     }
 }
 
+/// A `-k` pattern: a variable name, optionally ending in `*` (a prefix).
+fn parse_keep(s: &str) -> Result<String, String> {
+    let name = s.strip_suffix('*').unwrap_or(s);
+    if name.is_empty() || name.contains('*') || name.contains('=') {
+        return Err(format!(
+            "invalid pattern `-k {s}`, expected a variable name, optionally ending in `*`"
+        ));
+    }
+    Ok(s.to_owned())
+}
+
 fn parse_var(s: &str) -> Result<(String, String), String> {
     match s.split_once('=') {
         Some((k, v)) if crate::parse::is_valid_key(k) => Ok((k.to_owned(), v.to_owned())),
@@ -99,7 +118,7 @@ fn parse_var(s: &str) -> Result<(String, String), String> {
 
 /// Short options that take a value (`-c`'s is optional).
 fn takes_value(c: char) -> bool {
-    matches!(c, 'e' | 'v' | 'p' | 'c')
+    matches!(c, 'e' | 'v' | 'p' | 'c' | 'k')
 }
 
 type Argv<I> = std::iter::Peekable<I>;
@@ -164,6 +183,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(argv: I) -> Result<Args, String> 
     if args.cascade.is_some() && args.override_ {
         return Err("cascading env variables (-c) conflicts with overrides (-o)".into());
     }
+    if !args.keep.is_empty() && !args.ignore_env {
+        return Err("`-k` only applies with `-i` (--ignore-env)".into());
+    }
     Ok(args)
 }
 
@@ -196,6 +218,8 @@ fn apply<I: Iterator<Item = OsString>>(
         "-e" => args.paths.push(value(it)?),
         "-v" => args.vars.push(parse_var(&utf8(value(it)?)?)?),
         "-p" => args.print = Some(utf8(value(it)?)?),
+        "-k" | "--keep" => args.keep.push(parse_keep(&utf8(value(it)?)?)?),
+        "-i" | "--ignore-env" => args.ignore_env = flag()?,
         "-c" => {
             // Optional value: the next argument is taken as the
             // environment name unless it looks like an option.
@@ -346,6 +370,10 @@ mod tests {
             "--override",
             "--expand",
             "--no-expand",
+            "-i",
+            "--ignore-env",
+            "-k",
+            "--keep",
             "-q",
             "--quiet",
             "--no-quiet",
@@ -373,13 +401,44 @@ mod tests {
         assert_eq!(documented, expected);
 
         for o in OPTIONS {
-            let with_value = ["-e", "-v", "-p"].contains(o);
-            let argv: Vec<&str> = if with_value {
+            let with_value = ["-e", "-v", "-p", "-k", "--keep"].contains(o);
+            let mut argv: Vec<&str> = if with_value {
                 vec![o, if *o == "-v" { "K=V" } else { "x" }]
             } else {
                 vec![o]
             };
+            if ["-k", "--keep"].contains(o) {
+                argv.push("-i");
+            }
             assert!(p(&argv).is_ok(), "{o} is documented but not accepted");
+        }
+    }
+
+    #[test]
+    fn ignore_env_and_keep() {
+        let a = p(&["cmd"]).unwrap();
+        assert!(!a.ignore_env && a.keep.is_empty());
+
+        let a = p(&["-i", "-k", "PATH", "--keep=APP_*", "-kHOME", "cmd"]).unwrap();
+        assert!(a.ignore_env);
+        assert_eq!(a.keep, vec!["PATH", "APP_*", "HOME"]);
+        assert_eq!(a.command, vec!["cmd"]);
+
+        let a = p(&["-ik", "PATH", "--ignore-env", "--keep", "X"]).unwrap();
+        assert!(a.ignore_env);
+        assert_eq!(a.keep, vec!["PATH", "X"]);
+        assert_eq!(p(&["-qik=A*"]).unwrap().keep, vec!["A*"]);
+    }
+
+    #[test]
+    fn keep_errors() {
+        let e = p(&["-k", "PATH"]).unwrap_err();
+        assert!(e.contains("only applies with `-i`"), "{e}");
+        assert!(p(&["-i", "-k"]).is_err());
+        assert!(p(&["--ignore-env=1"]).is_err());
+        for bad in ["", "*", "**", "A*B", "*A", "A**", "A=B"] {
+            let e = p(&["-i", "-k", bad]).unwrap_err();
+            assert!(e.contains("invalid pattern"), "{bad}: {e}");
         }
     }
 

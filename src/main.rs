@@ -3,7 +3,7 @@ mod expand;
 mod parse;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process;
 #[cfg(not(unix))]
@@ -27,11 +27,54 @@ enum State {
     Done(String),
 }
 
+/// The inherited environment, as `(name, value)` pairs.
+type Env = Vec<(OsString, OsString)>;
+
+/// The inherited environment the command starts from: all of it, or with
+/// `-i` only the variables kept with `-k`. Precedence, interpolation and the
+/// command all see this, never the process environment directly, so a
+/// dropped variable can't reach the command through a `.env` reference.
+fn inherited(args: &args::Args) -> Env {
+    env::vars_os()
+        .filter(|(k, _)| !args.ignore_env || args.keep.iter().any(|p| keeps(p, k)))
+        .collect()
+}
+
+/// Whether the `-k` pattern (a name, or a prefix followed by `*`) matches
+/// `name`.
+fn keeps(pattern: &str, name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    match pattern.strip_suffix('*') {
+        Some(prefix) => {
+            name.len() >= prefix.len() && same_name(&name[..prefix.len()], prefix.as_bytes())
+        }
+        None => same_name(name, pattern.as_bytes()),
+    }
+}
+
+/// Whether two environment variable names are the same: Windows ignores
+/// case (`Path` is `PATH`), Unix doesn't.
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// The value of `name` in the inherited environment.
+fn lookup<'a>(env: &'a Env, name: &str) -> Option<&'a OsString> {
+    env.iter()
+        .find(|(k, _)| same_name(k.as_encoded_bytes(), name.as_bytes()))
+        .map(|(_, v)| v)
+}
+
 /// Resolves names against the environment the command will see:
 /// `-v` variables, then `.env` variables, then the inherited environment.
 struct Resolver<'a> {
     cli: &'a [(String, String)],
     vars: &'a [FileVar],
+    inherited: &'a Env,
     state: Vec<State>,
     expand: bool,
 }
@@ -49,7 +92,7 @@ impl Resolver<'_> {
                 return self.resolve(i).map(Some);
             }
         }
-        Ok(env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+        Ok(lookup(self.inherited, name).map(|v| v.to_string_lossy().into_owned()))
     }
 
     fn resolve(&mut self, i: usize) -> Result<String, Unset> {
@@ -94,7 +137,8 @@ fn usage_error(msg: &str) -> ! {
 /// Without override: the inherited environment wins, then the first file
 /// defining a key. With override: the last file defining a key wins over
 /// the environment. Within one file the last definition of a key wins.
-fn load(files: &[OsString], args: &args::Args) -> Vec<FileVar> {
+/// Variables dropped by `-i` don't count as inherited.
+fn load(files: &[OsString], args: &args::Args, inherited: &Env) -> Vec<FileVar> {
     let override_ = args.override_;
     let mut vars: Vec<FileVar> = Vec::new();
     for (file, path) in files.iter().enumerate() {
@@ -133,7 +177,7 @@ fn load(files: &[OsString], args: &args::Args) -> Vec<FileVar> {
             match existing {
                 Some(i) if override_ => vars[i] = var,
                 Some(_) => continue,
-                None if override_ || env::var_os(&var.key).is_none() => vars.push(var),
+                None if override_ || lookup(inherited, &var.key).is_none() => vars.push(var),
                 None => continue,
             }
             applied += 1;
@@ -169,13 +213,21 @@ fn main() {
         for (k, v) in &args.vars {
             let _ = writeln!(out, "{k}={v}");
         }
+        if args.ignore_env {
+            // Names only: the values may be secrets.
+            for (k, _) in inherited(&args) {
+                let _ = writeln!(out, "{} (inherited)", k.to_string_lossy());
+            }
+        }
         return;
     }
 
-    let vars = load(&files, &args);
+    let inherited = inherited(&args);
+    let vars = load(&files, &args, &inherited);
     let mut resolver = Resolver {
         cli: &args.vars,
         vars: &vars,
+        inherited: &inherited,
         state: vars.iter().map(|_| State::Raw).collect(),
         expand: args.expand,
     };
@@ -225,7 +277,11 @@ fn main() {
         .collect();
     env.extend(args.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     drop(out);
-    run(program, rest, &env);
+    // On Windows the child otherwise inherits this process's environment
+    // as it is: only replace it with `-i`.
+    #[cfg(not(unix))]
+    let inherited = args.ignore_env.then_some(inherited);
+    run(program, rest, inherited, &env);
 }
 
 #[cfg(unix)]
@@ -245,7 +301,7 @@ mod unix {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::{env, process, ptr};
+    use std::{process, ptr};
 
     extern "C" {
         fn execve(
@@ -289,9 +345,13 @@ mod unix {
         io::Error::last_os_error()
     }
 
-    pub fn run(program: &OsString, args: &[OsString], vars: &[(&str, &str)]) -> ! {
+    pub fn run(
+        program: &OsString,
+        args: &[OsString],
+        mut environ: super::Env,
+        vars: &[(&str, &str)],
+    ) -> ! {
         // The environment: inherited, then our variables on top.
-        let mut environ: Vec<(OsString, OsString)> = env::vars_os().collect();
         for (k, v) in vars {
             match environ.iter_mut().find(|(ek, _)| ek == k) {
                 Some(e) => e.1 = (*v).into(),
@@ -427,9 +487,13 @@ mod unix {
 }
 
 /// Windows has no exec: run the command as a child and forward its exit code.
+/// `inherited` replaces the environment the child would inherit (`-i`).
 #[cfg(not(unix))]
-fn run(program: &OsString, args: &[OsString], vars: &[(&str, &str)]) -> ! {
+fn run(program: &OsString, args: &[OsString], inherited: Option<Env>, vars: &[(&str, &str)]) -> ! {
     let mut cmd = Command::new(program);
+    if let Some(inherited) = inherited {
+        cmd.env_clear().envs(inherited);
+    }
     cmd.args(args).envs(vars.iter().copied());
     #[cfg(windows)]
     {

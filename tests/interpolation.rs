@@ -460,3 +460,41 @@ fn debug_does_not_evaluate_checks() {
     let d = Dir::new(&[(".env", "A=${MISSING_VAR:?msg}\n")]);
     d.dotenv(&["--debug"]).run().assert_code(0);
 }
+
+#[test]
+fn dropped_variables_are_unset_for_references() {
+    let d = Dir::new(&[(
+        ".env",
+        "LEAK=[$SECRET]\nDEF=${SECRET:-default}\nALT=${SECRET+set}\nKEPT=$APP_X\n",
+    )]);
+    let env = [("SECRET", "s3cr3t"), ("APP_X", "x")];
+    let args = ["-i", "-k", "APP_*"];
+    assert_eq!(d.print_env(&args, "LEAK", &env), "[]");
+    assert_eq!(d.print_env(&args, "DEF", &env), "default");
+    assert_eq!(d.print_env(&args, "ALT", &env), "");
+    assert_eq!(d.print_env(&args, "KEPT", &env), "x");
+    // Without -i the same file sees them.
+    assert_eq!(d.print_env(&[], "LEAK", &env), "[s3cr3t]");
+}
+
+#[test]
+fn self_reference_with_ignore_env_sees_only_kept_values() {
+    let d = Dir::new(&[(".env", "LIST=extra:$LIST\n")]);
+    let env = [("LIST", "inherited")];
+    assert_eq!(d.print_env(&["-i", "-o"], "LIST", &env), "extra:");
+    assert_eq!(
+        d.print_env(&["-i", "-k", "LIST", "-o"], "LIST", &env),
+        "extra:inherited"
+    );
+}
+
+#[test]
+fn dropped_required_variable_is_an_error() {
+    let d = Dir::new(&[(".env", "A=${SECRET:?must be set}\n")]);
+    let out = d.dotenv(&["-i", "-p", "A"]).env("SECRET", "s").run();
+    out.assert_error("SECRET: must be set");
+    assert_eq!(
+        d.print_env(&["-i", "-k", "SECRET"], "A", &[("SECRET", "s")]),
+        "s"
+    );
+}
