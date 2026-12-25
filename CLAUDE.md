@@ -39,6 +39,10 @@ scripts/build.sh <target> --stable           # same, without nightly
 renamed between nightlies, so bump the pin deliberately and check the build
 still works. Linux targets need `zig` and `cargo-zigbuild` on PATH
 (`pip install ziglang cargo-zigbuild`); glibc targets link against glibc 2.17.
+CI installs Zig with the local `.github/actions/setup-zig` action: the
+`ziglang` wheel from PyPI, pinned by version and hash in its
+`requirements.txt` (update both together), in a virtualenv that
+cargo-zigbuild finds through `CARGO_ZIGBUILD_PYTHON_PATH`.
 
 ## Layout
 
